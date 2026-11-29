@@ -68,7 +68,8 @@ fn expert_gemm_tile_sizes() {
             let s8 = time(&|| gpu.gemm(ty, rows, cols, dtl.addr(), ne, dx.addr(), cols, m, 0, dy.addr(), rows, 0).unwrap());
             let sf = time(&|| gpu.gemm(GgmlType::F16, rows, cols, dtl.addr(), ne, dx.addr(), cols, m, 0, dy.addr(), rows, 0).unwrap());
             let flops = 2.0 * (m * rows * cols) as f64;
-            eprintln!("  {bk} {c:3} pos x {ne} tiles ({m:5} rows): {} {s8*1e3:8.3} ms {:6.2} TFLOPS | F16 {sf*1e3:8.3} ms {:6.2} TFLOPS | F16/int8 {:5.2}x",
+            let (ms8, msf) = (s8 * 1e3, sf * 1e3);
+            eprintln!("  {bk} {c:3} pos x {ne} tiles ({m:5} rows): {} {ms8:8.3} ms {:6.2} TFLOPS | F16 {msf:8.3} ms {:6.2} TFLOPS | F16/int8 {:5.2}x",
                 ty.name(), flops / s8 / 1e12, flops / sf / 1e12, s8 / sf);
         }
     }
