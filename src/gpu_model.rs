@@ -2821,7 +2821,7 @@ impl<'a> GpuModel<'a> {
     fn park(&mut self) -> anyhow::Result<()> {
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
-            if self.prompt_cache_path.is_some() {
+            if self.save_on_request() {
                 if let Err(e) = self.save_prompt_cache() {
                     crate::say!("warning: could not save prompt cache: {e:#}");
                 }
@@ -2830,12 +2830,18 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// Whether a request writes the parked states to disk. Off by default: the whole set is 0.4-2.4 GB, and the stop
+    /// path saves it once (`STRATA_PC_EVERY_REQ=1` restores the per-request write of earlier builds).
+    fn save_on_request(&self) -> bool {
+        self.prompt_cache_path.is_some() && std::env::var("STRATA_PC_EVERY_REQ").is_ok_and(|v| v == "1")
+    }
+
     /// Snapshot the current saved state into `parked` and persist to `prompt_cache_path` (Warm Start).
     pub(crate) fn sync_saved_to_prompt_cache(&mut self) -> anyhow::Result<()> {
         if self.prompt_cache_path.is_none() { return Ok(()) }
         if let Some(pk) = self.snapshot_saved(self.cache_ram)? {
             self.insert_parked(pk);
-            self.save_prompt_cache()?;
+            if self.save_on_request() { self.save_prompt_cache()?; }
         }
         Ok(())
     }
