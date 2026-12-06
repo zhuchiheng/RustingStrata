@@ -107,6 +107,66 @@ prefill down), `92beefe2d` (an image prompt that drops the draft head also drops
 `2dbdb3235` (read-ahead on Windows through `PrefetchVirtualMemory`: `madvise` was a no-op there), `7bb105c99`
 (`STRATA_ATT_GQA_MIN`), `ccf5e8307` (a 500 logs its error).
 
+## HIP on this card: measured, and slower than Vulkan
+
+The same RX 7900 XTX on Windows, `--backend hip`, ROCm 6.4.50101 (`amdhip64_6.dll` + `hiprtc0604.dll` from
+`C:\Program Files\AMD\ROCm\6.4`). Both backends keep all experts on the card (10240/10240, 100% hit rate, 0 swaps),
+so the numbers compare kernels, not placement. `--mtp 0` in the first table, one run per cell.
+
+| | HIP | Vulkan | |
+|---|---|---|---|
+| prefill pp 512 | 1002 | 1096 | −9% |
+| prefill pp 4096 | 2682-3219 | 2719 | +0-18% |
+| prefill pp 16384 | 2571-2631 | 2267 | **+13-16%** |
+| decode tg 32 | 75-80 | 132-133 | **−40%** |
+
+With this fork's own serving flags (`--ctx 65536 --kv q4 --mtp 2`), HIP loses on both sides:
+
+| | HIP | Vulkan | |
+|---|---|---|---|
+| prefill pp 4096 | 1462-1507 | 1920 | −22% |
+| prefill pp 16384 | 1490-1498 | 1843 | −19% |
+| decode tg 32 at 4K | 92-93 | 189 | **−51%** |
+| decode tg 32 at 16K | 122-124 | 231 | **−47%** |
+
+**HIP wins prefill by 13-16% with a q8 cache and loses decode by 40%.** Two causes, both in the source:
+
+- `src/cuda/kernels.cu:5789`: `ATT_RUN_CP` is guarded by `!STRATA_HIP`, so the HIP build never instantiates the
+  `cp.async` K/V staging that the decode attention runs on. `src/hip/mod.rs:474` says the same from the launcher
+  side ("that path is the sm_80+ one"). The K/V tile then comes through registers instead.
+- `--kv q4` has no dedicated branch. `K_MODE == 1 && V_MODE == 1` has one (`kernels.cu:4835`); mode 2 (q4) falls
+  back to the generic path, which is why HIP's prefill drops 45% between q8 and q4 on this model while Vulkan's
+  drops 15%. `src/hip/mod.rs:53` still says "HIP has no q4/q2 cache rows", which is out of date (the kernels do
+  compile for mode 2) but matches the missing fast path.
+
+So on this machine the split is: **Vulkan for serving** (q4 KV, long context, decode), and HIP only for a
+prefill-heavy offline job, if one ever needs it.
+
+### Getting HIP to start on Windows
+
+Two things that are not obvious, both needed:
+
+- The HIP SDK for Windows ships `amdhip64_6.dll` and `hiprtc0604.dll` under `C:\Program Files\AMD\ROCm\6.4\bin`.
+  A cut-down ROCm tree that has `amdhip64_7.dll` but no `hiprtc*.dll` cannot run this backend: `hiprtc` compiles the
+  kernels at run time and there is no fallback. Copying `hiprtc0604.dll`, `hiprtc-builtins0604.dll` and
+  `amd_comgr0604.dll` from a matching install makes it work; **the version suffix must match the rest of the tree**.
+  A 7.2 `hiprtc0702.dll` dropped into a 6.4 tree compiled kernels and then hung the GPU long enough for the AMD
+  driver to report a timeout, with no 4101 event and no LiveKernelReport. Do not mix versions.
+- The clang that `hiprtc` reaches through `PATH` decides how good the compiled code is. On this machine two ROCm
+  6.4.50101 trees carried different clang builds (20.0.0git vs 21.0.0git); the 21.0.0git one compiled the same
+  kernels to **7x slower prefill** (20.6 against 149.8 tok/s at pp 64). Point `PATH` at the install whose clang
+  produced the numbers you expect.
+
+```
+set STRATA_HIP=C:\Program Files\AMD\ROCm\6.4\bin\amdhip64_6.dll
+set STRATA_HIPRTC=C:\Program Files\AMD\ROCm\6.4\bin\hiprtc0604.dll
+set STRATA_HIP_ARCH=gfx1100
+set PATH=C:\Program Files\AMD\ROCm\6.4\bin;%PATH%
+```
+
+`docs/HIP.md` says every number in it was measured on an RX 9070 XT (gfx1201), and Qwen4-35B-A3B is not in its
+model list. The tables above are the gfx1100 side of that gap.
+
 ## What to send in an issue
 
 - GPU model, OS, driver and version (Mesa version on Linux).
