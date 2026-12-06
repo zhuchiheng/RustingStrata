@@ -2922,6 +2922,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let (dir, extra) = (models_dir.unwrap_or_else(models_dir_default), std::sync::Arc::<std::sync::Mutex<Vec<PathBuf>>>::default());
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone()));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
+            install_stop_sources();
             let stop = on_sigterm();
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
             // the server exits. The model thread does that itself, after saving the expert profile (`Serving::stopped`);
@@ -2932,7 +2933,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
                 let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
+                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 {
+                    // The model thread writes the prompt cache on its way out; a 400K state is about 3.9 GB, so wait
+                    // for it rather than for a fixed 3 s.
+                    for _ in 0..30 { if SAVED.load(Relaxed) { break; } std::thread::sleep(Duration::from_millis(200)); }
+                    SAVED.store(true, Relaxed); say!("stopped"); std::process::exit(0); } }
                 else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
@@ -4771,7 +4776,8 @@ enum Next {
     Stop,
 }
 
-/// A flag that SIGTERM sets (instead of ending the process). Never set on Windows.
+/// A flag that SIGTERM sets (instead of ending the process). On Windows the console handler and the stop file
+/// (`STRATA_STOP_FILE`) set it through `install_stop_sources`.
 fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(unix)]
@@ -4783,6 +4789,54 @@ fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
     }
     &STOP
 }
+
+/// Set once the model thread has written the prompt cache while stopping: a console handler waits for it, because
+/// Windows tears the process down 5 s after CTRL_CLOSE/CTRL_LOGOFF/CTRL_SHUTDOWN.
+static SAVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Windows console events that end the process; the handler gets 5 s to finish writing the prompt cache.
+#[cfg(windows)]
+fn install_ctrl_handler() {
+    use std::sync::atomic::Ordering::Relaxed;
+    extern "system" fn h(kind: u32) -> i32 {
+        on_sigterm().store(true, Relaxed);
+        // CTRL_C_EVENT: returning lets the server drain requests and exit normally. The others tear the console down.
+        if kind != 0 {
+            let t = std::time::Instant::now();
+            while !SAVED.load(Relaxed) && t.elapsed() < std::time::Duration::from_millis(4200) {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        1
+    }
+    unsafe extern "system" {
+        // kernel32: adds a handler for CTRL_C, CTRL_BREAK, CTRL_CLOSE, CTRL_LOGOFF and CTRL_SHUTDOWN.
+        fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+    }
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        // SAFETY: the handler only touches atomics and sleeps, and the console keeps it for the process lifetime.
+        unsafe { SetConsoleCtrlHandler(Some(h), 1); }
+    });
+}
+
+/// Starts the sources that ask the server to stop: the Windows console events, and a file that a stop script
+/// creates (`STRATA_STOP_FILE`) for `taskkill`-free shutdowns.
+fn install_stop_sources() {
+    #[cfg(windows)]
+    install_ctrl_handler();
+    let Some(path) = std::env::var_os("STRATA_STOP_FILE").map(std::path::PathBuf::from) else { return };
+    let stop = on_sigterm();
+    std::thread::spawn(move || loop {
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        if !stop.load(Relaxed) && path.exists() {
+            let _ = std::fs::remove_file(&path);
+            say!("stop file seen ({}): stopping", path.display());
+            stop.store(true, Relaxed);
+        }
+    });
+}
+
 
 impl Serving {
     /// Answers requests until one asks for a model to be loaded, or until the model is to be freed or loaded again
@@ -5374,6 +5428,17 @@ fn serve_model(model: &Path, mut engine: Engine, s: &Serving, w: &mut Option<Tcp
     };
     if let Some((kind, (proposed, accepted))) = own_drafts && proposed > 0 {
         say!("{kind} drafts accepted {accepted}/{proposed} ({:.1}%)", 100.0 * accepted as f64 / proposed as f64);
+    }
+    // A stop request: write the parked states once, before the process goes away. Per-request saves are off unless
+    // `STRATA_PC_EVERY_REQ=1`, so this is the write that makes a restart reuse the prefix.
+    if matches!(next, Next::Stop) {
+        if let Runner::Gpu(g) = &mut l.r && g.prompt_cache_path.is_some() {
+            match g.save_prompt_cache() {
+                Ok(()) => say!("prompt cache saved"),
+                Err(e) => say!("warning: could not save prompt cache: {e:#}"),
+            }
+        }
+        SAVED.store(true, Relaxed);
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
