@@ -69,6 +69,44 @@ Environment variables. If one of them makes a problem go away, say which one in 
 - `STRATA_VK_SMEM_LIMIT`: the AMD proprietary driver reports 32768 on an RX 9070 XT although the card has 64 KB.
   RustingStrata raises that to 49152 itself. Never set it above what the card has.
 
+## RX 7900 XTX on Windows over OCuLink
+
+One RX 7900 XTX (gfx1100, 24 GB) behind an OCuLink x4 eGPU on Windows 11, Ryzen 7 8845H, 32 GB LPDDR5X. Reported by
+[zhuchiheng](https://github.com/zhuchiheng/RustingStrata); Vulkan backend, AMD driver. The model is Qwen4-35B-A3B
+(uncensored i1 IQ4_XS, 28.9 GB, MTP head in `blk.40`), served with
+
+```
+rustingstrata serve --model Qwen4-35B-A3B-i1-IQ4_XS.gguf --mmproj mmproj-Qwen4-35B-A3B-BF16.gguf \
+  --gpu --ctx 409600 --kv q4 --mtp 2 --vram-margin 0 --alias qwen4-35b-a3b --no-webui
+```
+
+`--kv q4` is what makes 400K context fit: f16 KV needs 8000 MB there and pushes ~3400 experts to host memory (decode
+falls to 30-60 tok/s), q4 needs 2250 MB and all 10496 experts stay on the card (16752 MB, 22.3 GB total). Measured:
+
+| Case | Result |
+|---|---|
+| 200-token reply, 30-token prompt | 188 tok/s decode |
+| Same prompt, first request after load | 87 tok/s (expert placement still adapting) |
+| 19K-token prompt, cold | 1639 tok/s prefill |
+| 19K-token prompt, fully cached | 174-179 tok/s decode, MTP 62-64% accepted |
+| 67K-token prompt, cold | 991 tok/s prefill, 116.5 tok/s decode, MTP 71% accepted |
+| Image prompt after a cached system prompt | works; the cached states made with the draft head are dropped |
+
+Five upstream commits after v1.5.2 change the numbers above; measured on the same card, same prompt, same flags, one
+sample each, old = v1.5.2 plus this fork's Windows/HIP build fixes:
+
+| | old | with the five |
+|---|---|---|
+| 19K prompt, fully cached, decode | 164.9 / 155.2 tok/s | 173.7 / 178.6 tok/s |
+| MTP accepted there | 54.8% / 48.6% | 62.1% / 64.5% |
+| 67K prompt, prefill | 1175 tok/s | 991 tok/s |
+| 67K prompt, decode | 102.1 tok/s | 116.5 tok/s |
+
+The commits: `59ffb7bf9` (fills the hyper-connection draft head in the chunked prefill: decode after a long prompt up,
+prefill down), `92beefe2d` (an image prompt that drops the draft head also drops the cached states made with it),
+`2dbdb3235` (read-ahead on Windows through `PrefetchVirtualMemory`: `madvise` was a no-op there), `7bb105c99`
+(`STRATA_ATT_GQA_MIN`), `ccf5e8307` (a 500 logs its error).
+
 ## What to send in an issue
 
 - GPU model, OS, driver and version (Mesa version on Linux).
