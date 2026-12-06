@@ -129,18 +129,34 @@ With this fork's own serving flags (`--ctx 65536 --kv q4 --mtp 2`), HIP loses on
 | decode tg 32 at 4K | 92-93 | 189 | **−51%** |
 | decode tg 32 at 16K | 122-124 | 231 | **−47%** |
 
-**HIP wins prefill by 13-16% with a q8 cache and loses decode by 40%.** Two causes, both in the source:
+Dropping the draft head separates the cause from MTP: at `--kv q4 --mtp 0`, pp 4096, decode is **30.6** on HIP and
+**126.3** on Vulkan (4.1x), against 77-80 on HIP at `--kv q8 --mtp 0`. So the q4 decode path is where HIP loses most,
+and it is not the draft depth.
 
-- `src/cuda/kernels.cu:5789`: `ATT_RUN_CP` is guarded by `!STRATA_HIP`, so the HIP build never instantiates the
-  `cp.async` K/V staging that the decode attention runs on. `src/hip/mod.rs:474` says the same from the launcher
-  side ("that path is the sm_80+ one"). The K/V tile then comes through registers instead.
-- `--kv q4` has no dedicated branch. `K_MODE == 1 && V_MODE == 1` has one (`kernels.cu:4835`); mode 2 (q4) falls
-  back to the generic path, which is why HIP's prefill drops 45% between q8 and q4 on this model while Vulkan's
-  drops 15%. `src/hip/mod.rs:53` still says "HIP has no q4/q2 cache rows", which is out of date (the kernels do
-  compile for mode 2) but matches the missing fast path.
+**The cause: the dedicated decode-attention kernels exist only at head_dim 128.** Qwen4-35B-A3B has
+`attention.key_length` 256. Both quantized caches are affected:
+
+- `kernels.cu:4836` `ink_attn_q8_hd128` (q8), which calls `ink_attn_scalar<128>`.
+- `kernels.cu:4920` `ink_attn_128_q4` (q4), whose own comment says the block owns 128 key positions and its
+  `constexpr int HD = 128` fixes the row layout.
+
+Neither has a 256 counterpart (`grep -n "ink_attn_256" src/cuda/kernels.cu` finds none), so this model's decode
+attention runs the generic path on both caches. That matches the shape of the numbers: q8 decode 77-80 against q4's
+30.6 is the generic q4 dequant being slower per key, not a different kernel.
+
+The first table's `--kv q8` prefill lead is real (13-16% at pp 16384, twice) and comes from the WMMA prefill path,
+which `docs/HIP.md:87-91` shows on gfx1201 as well (turning WMMA off drops pp 8192 from 2647 to 1303).
 
 So on this machine the split is: **Vulkan for serving** (q4 KV, long context, decode), and HIP only for a
 prefill-heavy offline job, if one ever needs it.
+
+Two things that are *not* the cause, checked so they need not be revisited:
+
+- The `!STRATA_HIP` guard on `ATT_RUN_CP` (`kernels.cu:5790`) only matters for an f16 cache
+  (`K_MODE == 0 && V_MODE == 0`); a quantized cache never takes that path on either backend.
+- HIP does not override `verify_rows()` (`src/backend.rs:705` defaults to 4), so `k = k.min(3)`
+  (`src/gpu_model.rs:852`) caps the draft depth at 3 against Vulkan's `TMAX - 1` = 16. That bites at `--mtp 4` and
+  above, but not at this fork's `--mtp 2`, which is why the tables above use it.
 
 ### Getting HIP to start on Windows
 
