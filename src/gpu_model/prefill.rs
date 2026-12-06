@@ -773,7 +773,7 @@ impl GpuModel<'_> {
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
+// STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first
@@ -1515,7 +1515,7 @@ impl GpuModel<'_> {
             let pf = self.pf.as_ref().unwrap();
             let eg = self.mtp.as_ref().unwrap().eagle.as_ref().unwrap();
             self.gpu.dtod(&pf.slab, 4 * (lh + (t - 1) * ne), &eg.cur_g, 0, 4 * ne)?;
-        } else if fill && hc_step {
+} else if fill && hc_step {
             // A hyper-connection draft head runs after the chunk, as `step_all` runs it: the first token with the
             // stack before the chunk (row 0 of `x`), then the rest with the chunk's rows, TMAX at a time through `x`
             // so one recorded graph serves every block. Without it the head starts with no prompt and drafts poorly.
