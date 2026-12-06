@@ -773,7 +773,7 @@ impl GpuModel<'_> {
         // Skip during M-RoPE image chunks (matching `step_embed`, which does not feed placeholder tokens to MTP).
         let fill = self.mtp_synced() && self.pf_mrope.is_none();
         let is_eagle = self.mtp.as_ref().is_some_and(|mh| mh.eagle.is_some());
-// STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
+        // STRATA_MTP_FILL_STEP=1: fill a hyper-connection head after the chunk, TMAX rows a time (the old way; to compare).
         let hc_step = c.hc_n > 0 && std::env::var("STRATA_MTP_FILL_STEP").is_ok_and(|v| v == "1");
         let mtp = self.mtp.as_ref().filter(|mh| fill && mh.eagle.is_none() && !hc_step);
         // STRATA_NAN_TRACE[=N]: from position N (default 0), one line per layer with the largest magnitude of each intermediate buffer, and the first

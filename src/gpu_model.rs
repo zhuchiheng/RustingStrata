@@ -15,6 +15,15 @@ pub fn step_rows_max() -> usize {
 const KV_START: usize = 512;
 /// The start when the slots do not all fit at `KV_START`.
 const KV_MIN: usize = 256;
+/// Growth attempts at smaller sizes after a slot's K/V found no VRAM for the size it wanted (`GpuModel::kv_reserve`):
+/// each halves the step from the cap it has. A prompt reserves its whole length at once, so without these a failure
+/// at the reserve leaves the slot at `KV_START`, too small for a window.
+const KV_LADDER: usize = 4;
+/// A sliding K/V window drops rows in multiples of this, so a row has the alignment of its position to every period
+/// the kernels index by: the QSA ring (32) and PLE ring (16), and the QSA mask words of 128 positions, which the
+/// prefill attention reads per 32-key group (with 16-key tiles, HIP at head_dim 256, a tile at an odd 16 reads the
+/// bits of the next 4 blocks; a drop of 32 moved where that lands and changed the output).
+const KV_DROP_STEP: usize = 128;
 use crate::backend::{att_gqa_min, ATT_SPLITS, Backend, Buf, GpuTensor};
 use crate::expert_cache::ExpertCache;
 use crate::model::Model;
