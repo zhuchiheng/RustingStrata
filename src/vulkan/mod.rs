@@ -29,6 +29,7 @@ const SPV: &[(&str, &[u8])] = &[
     ("attn_prefill_dp", include_bytes!("spv/attn_prefill_dp.spv")),
     ("attn_prefill_llama", include_bytes!("spv/attn_prefill_llama.spv")),
     ("attn_prefill_tile", include_bytes!("spv/attn_prefill_tile.spv")),
+    ("attn_prefill_gather", include_bytes!("spv/attn_prefill_gather.spv")),
     ("attn_prefill_128", include_bytes!("spv/attn_prefill_128.spv")),
     ("attn_prefill_256", include_bytes!("spv/attn_prefill_256.spv")),
     ("conv_silu", include_bytes!("spv/conv_silu.spv")),
@@ -1731,6 +1732,25 @@ impl Backend for Vk {
         }
         Ok(())
     }
+    /// QSA gather prefill (see `Backend::attn_prefill_gather`). The shader walks each query row's cell list instead of
+    /// sweeping every key tile, so its cost follows `top_k` rather than the prompt depth; the tile sweep in
+    /// `attn_prefill_m` stays the A/B side for the same binary. Same task grouping as `attn_prefill_tile`: one
+    /// workgroup covers 32 (head, query) pairs of one KV head. No sink, no window: the host keeps the mask path there.
+    fn attn_prefill_gather(&self, q: u64, kc: u64, vc: u64, qg: u64, out: u64, step: u64, t: usize, nh: usize, nkv: usize,
+                           hd: usize, scale: f32, sel: u64, sst: usize) -> anyhow::Result<()> {
+        anyhow::ensure!(hd == 256, "attn_prefill_gather: head_dim {hd} unsupported (256)");
+        anyhow::ensure!(sel != 0 && sst != 0, "attn_prefill_gather: no cell list");
+        if t == 0 { return Ok(()); }
+        let g = nh / nkv;
+        let hper = g.min(32);
+        let bq = 32 / hper;
+        let hgroups = g.div_ceil(hper);
+        self.run("attn_prefill_gather", &[0, hd as u32], [t.div_ceil(bq), nkv * hgroups, 1],
+                 &[&q, &kc, &vc, &qg, &out, &step, &(t as u32), &(nh as u32), &(nkv as u32), &scale, &sel, &(sst as u32),
+                   &(bq as u32), &(hper as u32), &(hgroups as u32), &0u32])
+    }
+    /// Always available: the shader has no head-group specializations and no turbo-K/V restriction.
+    fn has_qsa_gather(&self) -> bool { true }
     fn moe_combine_seq(&self, x: u64, ye: u64, wts: u64, inv: u64, k: usize, sh: u64, sg: u64, n: usize, t: usize) -> anyhow::Result<()> {
         self.run("moe_combine_seq", &[], [(t * n).div_ceil(256), 1, 1], &[&x, &ye, &wts, &inv, &sh, &sg, &(k as u32), &(n as u32), &(t as u32)])
     }
