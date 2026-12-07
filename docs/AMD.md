@@ -47,8 +47,11 @@ echo high > /sys/class/drm/cardN/device/power_dpm_force_performance_level
 ```
 
 ## Switches for testing
-
 Environment variables. If one of them makes a problem go away, say which one in the issue.
+
+Prefill on a Qwen4 (`qwen4exp`) model uses the QSA gather kernel from 8K on; `STRATA_QSA_GATHER=N` moves that
+threshold and `=0` keeps the tile sweep, the A/B side in the same binary. What the gather bought and what was tried
+on top of it is in [VULKAN_QSA_GATHER.md](VULKAN_QSA_GATHER.md).
 
 | Variable | What it does |
 |---|---|
