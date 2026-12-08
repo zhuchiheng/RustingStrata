@@ -4147,9 +4147,14 @@ fn calib_backend_name(s: &CalibSettings, measured: &RefCell<String>) -> String {
 }
 
 /// The physical device the search measured on, for the v1 `gpu` compatibility check.
-fn calib_gpu_name(s: &CalibSettings, backend_name: &str) -> String {
-    s.device.first().and_then(|&d| backend::open(Some(backend_name), d).ok())
-        .map(|b| b.device().to_string()).unwrap_or_default()
+///
+/// Empty, deliberately. This used to open the device (`backend::open`) just to read its name, and on HIP that open
+/// plus its implicit close leaves the runtime in a state where the NEXT `Command::spawn` of a `bench` sample kills the
+/// process with 0xC0000005 -- which is why `calibrate` could never get past its first sample on this backend, while
+/// the same `bench` runs one at a time from a shell were fine. A name for a compatibility string is not worth that;
+/// the field is informational and every reader already treats it as optional.
+fn calib_gpu_name(_s: &CalibSettings, _backend_name: &str) -> String {
+    String::new()
 }
 
 fn write_report(s: &CalibSettings, result: &calibrate::SearchResult) -> anyhow::Result<()> {
