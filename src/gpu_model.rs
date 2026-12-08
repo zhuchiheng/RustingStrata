@@ -3375,13 +3375,6 @@ impl<'a> GpuModel<'a> {
         if a.gemm { self.gpu.gemm_dense(w, nt, x, xs, y, ys, 0) } else { self.mv(w, x, xs, y, ys, nt) }
     }
 
-    /// `hmv` with `hc_silu` folded into the store, where the backend can: one launch instead of two on every
-    /// hyper-connection read. False when it cannot, and then `hc_silu` still has to run.
-    fn hmv_silu(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, scale: f32) -> anyhow::Result<bool> {
-        if nt == 1 { return self.gpu.gemv_silu(w, x, y, scale); }
-        self.gpu.gemvn_silu(w, x, x_stride, y, y_stride, nt, scale)
-    }
-
     /// Hyper-connection read of the stacks at `r` (see `Model::hc_read`): the mixed vector into `a.h` (and `a.hq`),
     /// the injection weights into `a.inj`.
     /// `pre`: an `hc_write` of (`out`, `clear`) into the stacks to run first, fused with the norm.
@@ -3400,7 +3393,7 @@ impl<'a> GpuModel<'a> {
             }
             Some(inj) if nt == 1 && g.gemvq2_silu(&hr.down, inj, a.xn, a.lo, a.inj, 1.0 / hc as f32)? => silu_done = true,
             Some(inj) => g.gemvq2(&hr.down, inj, a.xn, d, 0, a.lo, a.inj, nt)?,
-            None => silu_done = self.hmv_silu(&hr.down, a.xn, d, a.lo, c.hc_rank, nt, 1.0 / hc as f32)?,
+            None => self.hmv(a, &hr.down, a.xn, d, a.lo, c.hc_rank, nt)?,
         }
         if !silu_done { g.hc_silu(a.lo, 1.0 / hc as f32, nt * c.hc_rank)?; }
         self.hmv(a, &hr.up, a.lo, c.hc_rank, a.hg, d, nt)?;
