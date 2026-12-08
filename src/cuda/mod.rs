@@ -1883,6 +1883,20 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// `gemv` with the activation folded into its store. `kernels.cu` reads `act == (signed char*)1` as "write
+    /// silu(acc * sc)", and `gemv_row` applies the caller's `sc1` first, so passing scale as an extra `sc1` gives
+    /// exactly `hc_silu` of the product. Only the float types take this path: the integer kernels fold a silu through
+    /// the same slot, but their `sc` is the weight scale rather than a free multiplier, so they are refused and the
+    /// caller runs the two kernels.
+    fn gemvn_silu(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize, scale: f32) -> anyhow::Result<bool> {
+        if !Self::float_ty(w.ty) || !(1..=4).contains(&nt) { return Ok(false); }
+        let (ncols, kn) = Self::gemv_cols("gemvn", w.ty, w.cols)?;
+        let (c, rpw) = Self::gemv_cfg(w.ty, w.rows, w.cols, 1);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32,
+                1u64, 0i64, 0i64, 0i32, w.scale * scale, 1.0f32, 0i64);
+        Ok(true)
+    }
+
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
@@ -1893,7 +1907,14 @@ impl Backend for Gpu {
 
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
         // The fused silu keeps hc_silu's bits only for a matrix of scale 1 (y * 1 * sc == y * sc).
-        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 { return Ok(false); }
+        if !Self::float_ty(a.ty) || a.ty != b.ty || a.cols != b.cols || a.rows < b.rows || a.scale != 1.0 {
+            if std::env::var_os("STRATA_SILUDBG").is_some() {
+                eprintln!("gemvq2_silu declined: float={} same_ty={} cols_eq={} rows_ok={} scale1={} a_ty={:?} a_scale={} cols={} b_ty={:?} b_scale={}",
+                    Self::float_ty(a.ty), a.ty == b.ty, a.cols == b.cols, a.rows >= b.rows, a.scale == 1.0,
+                    a.ty, a.scale, a.cols, b.ty, b.scale);
+            }
+            return Ok(false);
+        }
         let (ncols, k1) = Self::gemv_cols("gemv", a.ty, a.cols)?;
         let (mut c, rpw) = Self::gemv_cfg_sk(a.ty, a.rows, a.cols).unwrap_or_else(|| Self::gemv_cfg(a.ty, a.rows, a.cols, 1));
         c.grid_dim.2 = 2;

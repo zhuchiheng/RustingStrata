@@ -1158,10 +1158,11 @@ QTYPES(DEF_DEQUANT)
                              y + (size_t)k * rows, row, cols);                                                   \
     }                                                                                                           \
     extern "C" __global__ void gemvn_##NAME(const u8* w, const float* x, int xs, float* y, int ys, int rows, int cols, \
-                                            int rpw, int nt, const signed char*, long long w2, long long y2, int rows2, \
+                                            int rpw, int nt, const signed char* act, long long w2, long long y2, int rows2, \
                                             float sc1, float sc2, long long) {                                  \
         int row = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;                                                 \
         float sc = blockIdx.z ? sc2 : sc1;                                                                      \
+        bool silu_out = act == (const signed char*)1 && blockIdx.z == 0;                                        \
         w += blockIdx.z * w2; y = (float*)((char*)y + blockIdx.z * y2); if (blockIdx.z) rows = ys = rows2;      \
         if constexpr (is_tq<T>()) {                                                                             \
             tq_rows_lut(rpw);                                                                                   \
@@ -1174,10 +1175,10 @@ QTYPES(DEF_DEQUANT)
         }                                                                                                       \
         if (row >= rows) return;                                                                                \
         const u8* wr = w + row * ROWB(cols, SBB);                                                             \
-        if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc);                                   \
-        else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, row, cols, xs, ys, sc);                              \
-        else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, row, cols, xs, ys, sc);                              \
-        else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc);                                           \
+        if (nt == 2) gemv_row<T, SBB, P, 2>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                   \
+        else if (nt == 3) gemv_row<T, SBB, P, 3>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else if (nt == 4) gemv_row<T, SBB, P, 4>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);              \
+        else gemv_row<T, SBB, P, 1>(wr, x, y, row, cols, xs, ys, sc, 1, 0, silu_out);                           \
     }
 FTYPES(DEF_FGEMV)
 

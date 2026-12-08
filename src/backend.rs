@@ -331,6 +331,20 @@ pub trait Backend: Send {
     fn prequant_gemm_x(&self, _w: &GpuTensor, _n: usize, _x: u64, _x_stride: usize) -> anyhow::Result<()> { Ok(()) }
     /// y = W x (all rows of `w`).
     fn gemv(&self, w: &GpuTensor, x: u64, y: u64) -> anyhow::Result<()>;
+    /// `gemv` with `silu(y * scale)` written instead of `y * scale`: one launch where the caller would otherwise run
+    /// `hc_silu` after it. `scale` is the 1/hc of `hc_silu`. Backends whose GEMV cannot fold the activation return
+    /// false and the caller runs both.
+    fn gemv_silu(&self, w: &GpuTensor, x: u64, y: u64, scale: f32) -> anyhow::Result<bool> {
+        let _ = (w, x, y, scale);
+        Ok(false)
+    }
+    /// `gemvn` with the same folded activation, for the nt-token (speculative verify) path. False when the backend
+    /// cannot, and the caller runs `gemvn` and `hc_silu` separately.
+    fn gemvn_silu(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize,
+                  scale: f32) -> anyhow::Result<bool> {
+        let _ = (w, x, x_stride, y, y_stride, nt, scale);
+        Ok(false)
+    }
     /// y[t] = W x[t] for t < nt (1 to 4; x[t] at x + 4 * t * x_stride bytes, y[t] at y + 4 * t * y_stride); each
     /// weight block is read once for all nt.
     fn gemvn(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()>;
