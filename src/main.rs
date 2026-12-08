@@ -2525,6 +2525,15 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 line.push('\n');
                 std::fs::write(&path, line).with_context(|| format!("writing the JSON record to {}", path.display()))?;
             }
+            // The bench holds a Gpu and its buffers; on HIP the teardown order of the two crashes after the
+            // numbers are out (0xC0000005 on exit, deterministic). Every value the run produces has been written
+            // or printed by now, so exit without running those destructors.
+            if std::env::var_os("STRATA_BENCH_KEEP_EXIT").is_none() {
+                use std::io::Write as _;
+                let _ = std::io::stdout().flush();
+                let _ = std::io::stderr().flush();
+                std::process::exit(0);
+            }
         }
         Cmd::Calibrate { status_interval, pretty, graph, model, ctx, vram_margin, backend, device, split, kv, setup, lora, gpu: _, mtp_model, draft_model,
                          samples, reps, warmup, pp, tg, chunk_values, task, seed,
@@ -3725,8 +3734,15 @@ fn run_capped(mut c: Command, secs: u64, dir: &Path, id: usize) -> anyhow::Resul
     let status = child.wait()?;
     let stdout = std::fs::read_to_string(&out).unwrap_or_default();
     let stderr = std::fs::read_to_string(&err).unwrap_or_default();
-    let _ = std::fs::remove_file(&out);
-    let _ = std::fs::remove_file(&err);
+    let keep = std::env::var_os("STRATA_CALIB_KEEP_LOGS").is_some();
+    if !status.success() || keep {
+        // A failed sample's own stderr is the only place the child's reason survives.
+        eprintln!("calib sample {id}: status {status:?}\n--- stdout ---\n{stdout}\n--- stderr ---\n{stderr}");
+    }
+    if !keep {
+        let _ = std::fs::remove_file(&out);
+        let _ = std::fs::remove_file(&err);
+    }
     Ok(CappedOutput { success: status.success(), stdout, stderr })
 }
 
