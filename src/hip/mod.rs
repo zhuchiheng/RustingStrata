@@ -1437,6 +1437,18 @@ impl Backend for Gpu {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
 
+    /// `gemvn` with `hc_silu` folded into its store (see `gemv_silu`); `kernels.cu` reads `act == (signed char*)1`
+    /// the same way for the nt-token kernel, so the speculative verify stops paying a separate `hc_silu` launch.
+    fn gemvn_silu(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize,
+                  scale: f32) -> anyhow::Result<bool> {
+        if !Self::float_ty(w.ty) || !(1..=4).contains(&nt) { return Ok(false); }
+        let (ncols, kn) = Self::gemv_cols("gemvn", w.ty, w.cols)?;
+        let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        launch!(self, &kn, c, w.ptr, x, x_stride as i32, y, y_stride as i32, w.rows as i32, ncols, rpw, nt as i32,
+                1u64, 0i64, 0i64, 0i32, w.scale * scale, 1.0f32, 0i64);
+        Ok(true)
+    }
+
     fn gemvq(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, y: u64, y_stride: usize, nt: usize) -> anyhow::Result<()> {
         self.gemvq_pair(w, x, x_stride, xq, y, y_stride, nt, (0, 0, 0, 1.0f32), 1)
     }
