@@ -27,6 +27,27 @@ static NO_GRAPH: LazyLock<bool> = LazyLock::new(|| {
 });
 /// `STRATA_HIP_TRACE`: name every launch before it goes out, so a fault that kills the process names the kernel.
 static TRACE: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_HIP_TRACE").is_some());
+/// `STRATA_KPROF`: device time per kernel launch, summed by kernel name and launch shape, printed when the `Gpu`
+/// drops. Debugging only: graphs are off (a per-launch sync cannot be captured) and every launch waits, so the run is
+/// slower than a real decode; what it reports is where a token's milliseconds go.
+static KPROF: LazyLock<bool> = LazyLock::new(|| std::env::var_os("STRATA_KPROF").is_some());
+static KPROF_T: std::sync::Mutex<std::collections::BTreeMap<String, (f64, u64)>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+fn kprof_dump() {
+    let t = KPROF_T.lock().unwrap();
+    if t.is_empty() { return; }
+    let mut v: Vec<_> = t.iter().collect();
+    v.sort_by(|a, b| b.1.0.total_cmp(&a.1.0));
+    let tot: f64 = v.iter().map(|e| e.1.0).sum();
+    let calls: u64 = v.iter().map(|e| e.1.1).sum();
+    eprintln!("kprof: {:<48} {:>10} {:>8} {:>9} {:>6}", "kernel", "total ms", "calls", "avg us", "%");
+    for (n, (ms, c)) in v.iter().take(40) {
+        eprintln!("kprof: {:<48} {:>10.2} {:>8} {:>9.2} {:>5.1}%", n, ms, c, ms * 1000.0 / *c as f64, 100.0 * ms / tot);
+    }
+    eprintln!("kprof: all kernels {tot:.2} ms over {calls} launches");
+}
+
 /// The CU counts of the devices opened so far, by index: the dense GEMV sizes its launch by its own device's.
 static N_CU: std::sync::RwLock<Vec<usize>> = std::sync::RwLock::new(Vec::new());
 
@@ -94,7 +115,13 @@ pub struct Gpu {
     moe_plan: std::cell::RefCell<Option<(usize, usize, Vec<u32>, Vec<f32>)>>,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None when they hold nothing.
-    q8: Mutex<(Buf, Option<[u64; 4]>)>,
+    ///
+    /// Two slots, picked by the row count. A speculative verify asks for `nt` rows where a plain decode step asks for
+    /// one, and with a single buffer every switch between the two threw the other's rows away: on Qwen4-35B-A3B that
+    /// requantizes two extra times a token (once for the token's own pass, once when the MTP verify re-enters the 30
+    /// DeltaNet layers), which `STRATA_KPROF` put at 17% of the decode's kernel time. Slot 0 serves `n_x <= 1`, slot 1
+    /// the wider verifies; a third distinct count uses slot 1, as a single buffer did.
+    q8: Mutex<[(Buf, Option<[u64; 4]>); 2]>,
 }
 
 // The HIP handles are raw pointers but the runtime is thread-safe for the calls the backend makes, and `Backend`
@@ -524,6 +551,7 @@ impl Gpu {
         let wm = hip_wmma && wmma_arch(&arch);
         let (mla_wmma, idx_wmma) = (wm && std::env::var_os("STRATA_MLA_SIMT").is_none(), wm && std::env::var("STRATA_IDX_WMMA").is_ok_and(|v| v == "1"));
         let q8 = alloc_raw(&hip, 1)?;
+        let q8b = alloc_raw(&hip, 1)?;
         let rdna2 = arch.starts_with("gfx103");
         let blas = (std::env::var("STRATA_HIPBLAS").map(|v| v != "0").unwrap_or(rdna2))
             .then(|| ffi::Blas::open().ok()).flatten()
@@ -531,7 +559,7 @@ impl Gpu {
         if blas.is_some() { crate::say!("hipblas: prefill GEMMs run on GemmEx (fp16 in, f32 compute)"); }
         Ok(Gpu { hip, device, stream, side, marks, next_mark: Default::default(), pinned: Default::default(), beside: Default::default(), beside_lag: Default::default(), fns, arch, kv_mode: if kv_k_mode == kv_v_mode { kv_k_mode } else { 10 }, kv_k_mode, kv_v_mode, flags: ink_flags(), pci, max_smem, sms, mla_wmma, idx_wmma, am: am_buf,
                  graphs: Mutex::new(HashMap::new()), graph_failed: Default::default(), fr: Mutex::new((HashMap::new(), Vec::new())), staging: Mutex::new(staging), blas, att_kv: Default::default(), att_q: Default::default(), att_s: Default::default(), att_inv: Default::default(), blas_w: Default::default(), blas_x: Default::default(), blas_y: Default::default(), blas_idx: Default::default(), moe_plan: Default::default(),
-                 q8: Mutex::new((q8, None)) })
+                 q8: Mutex::new([(q8, None), (q8b, None)]) })
     }
 
     pub fn arch(&self) -> &str { &self.arch }
@@ -540,12 +568,20 @@ impl Gpu {
     pub fn launch(&self, name: &str, c: LaunchConfig, args: &mut [&mut dyn Any]) -> anyhow::Result<()> {
         let f = *self.fns.get(name).ok_or_else(|| anyhow::anyhow!("HIP kernel {name} is not loaded"))?;
         if *TRACE { eprintln!("hip launch {name} grid {:?} block {:?} smem {}", c.grid_dim, c.block_dim, c.shared_mem_bytes); }
+        // `STRATA_KPROF`: an event before and after the launch, then a wait, so the pair measures this kernel alone.
+        // Debugging only: it turns graphs off (they cannot be captured around a per-launch sync) and every launch pays
+        // a round trip, so a run under it is slower than the real decode. The sum of the per-kernel times is what
+        // matters: it says where a token's milliseconds go. Ported from PR #289's CUDA version.
+        // HIP refuses to synchronise an event recorded in a capturing stream, so a capture that still happens (the
+        // load-time warm-up does not go through `graph`) stays untimed instead of failing the launch.
+        let prof = if *KPROF && !self.capturing() { Some(self.kprof_start()?) } else { None };
         let mut params: Vec<*mut c_void> = args.iter_mut().map(|a| (*a as *mut dyn Any).cast::<c_void>()).collect();
         let r = unsafe {
             (self.hip.launch)(f, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0, c.block_dim.1, c.block_dim.2,
                               c.shared_mem_bytes, self.stream, params.as_mut_ptr(), std::ptr::null_mut())
         };
         if r != ffi::HIP_SUCCESS { bail!("{}: {}", name, self.hip.err(r)) }
+        if let Some(t) = prof { self.kprof_stop(t, name, c)?; }
         // `STRATA_HIP_SYNC`: wait after every launch, so a hardware exception or bad argument names the kernel that
         // raised it instead of the sync at the end of the pass. Debugging only: no overlap and no graphs.
         if *SYNC_EACH {
@@ -553,6 +589,15 @@ impl Gpu {
         }
         Ok(())
     }
+
+    /// Open a `STRATA_KPROF` window: a timing event recorded on the stream before the launch.
+    fn kprof_start(&self) -> anyhow::Result<Timed<'_>> {
+        let start = Event::timed(&self.hip)?;
+        start.record(self.stream)?;
+        Ok(Timed { gpu: self, start, end: Event::timed(&self.hip)? })
+    }
+
+    fn kprof_stop(&self, t: Timed<'_>, name: &str, c: LaunchConfig) -> anyhow::Result<()> { t.stop(name, c) }
 
     fn wait(&self) -> anyhow::Result<()> {
         self.hip.check(unsafe { (self.hip.stream_sync)(self.side) }, "hipStreamSynchronize(side)")?;
@@ -764,7 +809,12 @@ impl Gpu {
         let grid = if sm { (grid.0, nd.div_ceil(32) as u32) } else { grid };
         // q8 rows are loaded 16 bytes at a time, aligned only for a multiple of 128 columns (Q8_ROW's stride). The
         // scratch grows with hipMalloc, which a capture forbids: a graph that needs a bigger one keeps the f16 kernel.
+        // `q8` holds two slots: slot 0 the single-row quantizations a plain decode step makes, slot 1 the wider ones a
+        // speculative verify makes. Keeping them apart means a verify no longer throws away the decode's rows (see the
+        // field's comment).
         let mut q8 = self.q8.lock().unwrap();
+        let slot = usize::from(n_x > 1);
+        let q8 = &mut q8[slot];
         let key = Some([x, x_stride as u64, n_x as u64, cols as u64]);
         let reuse = same && q8.1 == key;
         let grow = !reuse && q8.0.len() < n_x * (cols + cols / 8 + cols / 4);
@@ -782,7 +832,7 @@ impl Gpu {
         }
         // Only SAME_X promises that x still holds what was quantized: the same address can hold new rows.
         if !same { q8.1 = None; }
-        let xq = self.q8_x(&mut q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
+        let xq = self.q8_x(q8, ty, cols, n_x, x, x_stride)?.expect("int8 GEMM without a quantized x");
         launch!(self, &kname(if sm { "gemmis" } else { "gemmi" }, ty), cfg(grid, 2 * GEMM_BM as u32, 0),
                 tiles, wd, nd as i32, xq, xrow, y, y_stride as i32, rows as i32, (cols / 64) as i32, act, w_scale);
         // Tile lists: gemmi_* skips the tiles of at most 32 positions, which gemmis_* takes.
@@ -905,8 +955,44 @@ impl Event {
     }
 }
 
+
+
+/// Two timing-enabled events around one kernel, for `STRATA_KPROF` (`hipEventElapsedTime` needs them enabled).
+struct Timed<'a> { gpu: &'a Gpu, start: Event, end: Event }
+
+impl Timed<'_> {
+    /// Record the closing event, wait for it, and fold the difference into the per-kernel table.
+    fn stop(self, name: &str, c: LaunchConfig) -> anyhow::Result<()> {
+        let hip = self.gpu.hip.clone();
+        hip.check(unsafe { (hip.event_record)(self.end.ev, self.gpu.stream) }, "hipEventRecord(end)")?;
+        hip.check(unsafe { (hip.event_sync)(self.end.ev) }, "hipEventSynchronize(timed)")?;
+        let mut ms = 0f32;
+        hip.check(unsafe { (hip.event_elapsed)(&mut ms, self.start.ev, self.end.ev) }, "hipEventElapsedTime")?;
+        let key = format!("{} g{}x{}z{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0);
+        let done = {
+            let mut m = KPROF_T.lock().unwrap();
+            let e = m.entry(key).or_insert((0.0, 0));
+            e.0 += ms as f64;
+            e.1 += 1;
+            m.values().map(|v| v.1).sum::<u64>()
+        };
+        // A KPROF run is usually stopped with taskkill, which skips `Drop`; print as it goes so the table is never lost.
+        if done % 5000 < 2000 && done > 0 { kprof_dump(); }
+        Ok(())
+    }
+}
+
 impl Drop for Event {
     fn drop(&mut self) { unsafe { (self.hip.event_destroy)(self.ev) }; }
+}
+
+impl Event {
+    /// An event the device times (`hipEventCreate` without `hipEventDisableTiming`).
+    fn timed(hip: &Arc<ffi::Hip>) -> anyhow::Result<Event> {
+        let mut ev: ffi::Event = std::ptr::null_mut();
+        hip.check(unsafe { (hip.event_create)(&mut ev, 0) }, "hipEventCreate(timing)")?;
+        Ok(Event { hip: hip.clone(), ev })
+    }
 }
 
 /// Recorded graphs kept before a forward runs uncaptured (CUDA's cap, same reason).
