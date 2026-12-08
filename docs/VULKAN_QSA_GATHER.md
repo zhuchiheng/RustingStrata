@@ -22,7 +22,8 @@ request with 61 tool schemas (a DSH agent turn):
 |---|---:|---:|
 | tile sweep (`STRATA_QSA_GATHER=0`) | 990.4 tok/s | 147.8 tok/s |
 | gather | **1325.4 tok/s** | 145.8 tok/s |
-| (HIP, for scale) | 2524 tok/s | ~100 tok/s |
+| (HIP, for scale, before its own QSA work) | 2524 tok/s | ~100 tok/s |
+| (HIP after `qsa_score_t` reached its launch path) | 2622 tok/s | ~70-100 tok/s |
 
 `tests/vulkan_gather.rs` is the fp32 reference test, the counterpart of the HIP one: G 4/8/12/16, a later chunk
 (step 40, so dense rows exercise `step`), and the gated variant. Max |diff| is 9e-9 for every group, against 7e-6 for
@@ -46,7 +47,33 @@ The common lesson: **Vulkan prefill here is not bandwidth-bound in a way these c
 were attempts to reduce memory traffic and both were slower; the one that changed the arithmetic was slower too. The
 8K threshold in `QSA_GATHER_MIN` is right as it stands.
 
-## Why HIP is still ~1.9x faster
+## The score step: occupancy, not reads
+
+`qsa_score.comp` walks every pooled block once per 8 query rows, and at 300K positions (65k blocks a row) that walk is
+the bulk of a prefill chunk. The obvious fix is the one HIP took in #244 - `qsa_score_t` stages 64 rows and reads a
+block once for all of them - so it was ported here twice, and both ports were slower:
+
+| rows a workgroup | shared memory | prefill (262K prompt) | `qsa_sel` |
+|---:|---:|---:|---:|
+| **8 (current)** | 16 KB | **1147.5 tok/s** | **86.9 ms** |
+| 16 | 32 KB | 1121.6 tok/s (**-2.3%**) | 100.7 ms |
+| 64 (row in global memory, queries read per block) | ~0 | 1028 tok/s (-10%) | 1918 ms |
+
+The AMD driver reports 32 KB of compute shared memory (the backend raises it to 48 KB), so **8 rows already uses half
+of it**: a 16-row workgroup takes the whole 32 KB and only one workgroup fits a compute unit where two did. Halving
+the pool reads does not pay for halving the parallelism. At 64 rows the queries no longer fit at all, so they are read
+back from global memory once per block and the trade fails outright.
+
+This is the same rule that made `qsa_select_g` and the 256-thread select losses on HIP: **QSA prefill here is a
+throughput kernel whose performance is set by how many workgroups are in flight**, and every attempt to buy reuse with
+shared memory or a wider block spent that occupancy. `STRATA_VK_QSA_ROWS` was not kept: the 16-row kernel it switched
+to measured slower, so the switch and the kernel both came out.
+
+The upstream prefill commits that landed after 1.7.0 (`1e2a52ccc` PLE rows on the rayon pool, `def4c40ab` one
+embedding copied into the HC streams) are backend-agnostic and do apply here; measured on the same 262K prompt they
+move Vulkan by about 2%, inside the run-to-run spread.
+
+## Why HIP is still ~2.3x faster
 
 It is the task mapping, not the memory access.
 
@@ -70,5 +97,5 @@ dispatch (launch overhead per wave), neither of which was tried.
 - `tests/vulkan_gather.rs` is the guard rail: any rewrite must keep the 1e-4 ceiling against the fp32 reference, which
   the current kernel clears by four orders of magnitude.
 - The DSH-shaped workload (93K prompt, 61 tool schemas, 900-token reply) is the one that matters for agent use: decode
-  dominates there, and on this card Vulkan decodes 1.5-1.7x faster than HIP (147-175 against 100-103), so prefilling
-  1.9x slower is often still the better trade.
+  dominates there, and on this card Vulkan decodes 1.3-1.5x faster than HIP (126-136 against 70-100), so prefilling
+  2.3x slower is often still the better trade.
