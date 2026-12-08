@@ -237,6 +237,8 @@ pub struct Hip {
     pub event_record: unsafe extern "C" fn(Event, Stream) -> c_int,
     pub event_sync: unsafe extern "C" fn(Event) -> c_int,
     pub event_destroy: unsafe extern "C" fn(Event) -> c_int,
+    /// Milliseconds between two recorded events (`hipEventElapsedTime`, which wants timing-enabled events).
+    pub event_elapsed: unsafe extern "C" fn(*mut f32, Event, Event) -> c_int,
     pub stream_wait_event: unsafe extern "C" fn(Stream, Event, u32) -> c_int,
     pub host_malloc: unsafe extern "C" fn(*mut *mut c_void, usize, u32) -> c_int,
     pub host_free: unsafe extern "C" fn(*mut c_void) -> c_int,
@@ -300,6 +302,7 @@ impl Hip {
             event_record: g!("hipEventRecord"),
             event_sync: g!("hipEventSynchronize"),
             event_destroy: g!("hipEventDestroy"),
+            event_elapsed: g!("hipEventElapsedTime"),
             stream_wait_event: g!("hipStreamWaitEvent"),
             host_malloc: g!("hipHostMalloc"),
             host_free: g!("hipHostFree"),
