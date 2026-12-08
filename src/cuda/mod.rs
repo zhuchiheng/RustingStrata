@@ -137,7 +137,13 @@ pub struct Gpu {
     dp4a_gemm: bool,
     /// q8 rows of the last integer GEMM's X (see quant_q8 in kernels.cu), grown on demand, and which x they hold
     /// (x, x_stride, n_x, cols) for a `SAME_X` call; None after a call without it that did not quantize.
-    q8: std::sync::Mutex<(CudaSlice<u8>, Option<[u64; 4]>)>,
+    /// q8 rows of the last integer GEMM's X, and which x they hold.
+    ///
+    /// Two slots, picked by the row count: a speculative verify asks for `nt` rows where a plain decode step asks for
+    /// one, so with a single buffer every switch between them threw the other's rows away and the next layers
+    /// requantized from scratch. `STRATA_KPROF` put that at 17% of a decode reply on HIP, where the same split is in
+    /// place; this is the CUDA side of the same fix.
+    q8: std::sync::Mutex<[(CudaSlice<u8>, Option<[u64; 4]>); 2]>,
     prefill_input: std::sync::Mutex<Option<PrefillInput>>,
     moe_gate_q8: std::sync::Mutex<Option<(CudaSlice<u8>, Option<[u64; 4]>)>>,
     /// `gemmd_*` scratch for a GEMM that two blocks share the columns of: a slot per stream (see `GEMMD_SLOT`),
@@ -854,7 +860,7 @@ impl Gpu {
             let name = "ink_attn_q8_hd128";
             fns.insert(name.to_string(), module.load_function(name).with_context(|| format!("kernel {name}"))?);
         }
-        let q8 = std::sync::Mutex::new((stream.alloc_zeros::<u8>(1)?, None));
+        let q8 = std::sync::Mutex::new([(stream.alloc_zeros::<u8>(1)?, None), (stream.alloc_zeros::<u8>(1)?, None)]);
         let am = stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = ctx.new_event(None)?;
@@ -957,7 +963,10 @@ impl Gpu {
         let odd = n0 < BESIDE && n0 % 2 == 1;
         let pin = || if n0 < BESIDE { self.nb.store(n0, Relaxed) };
         let int8 = ((self.i8_gemm && self.int8_mma) || self.dp4a_gemm) && self.mmq_on(ty) && cols.is_multiple_of(128);
+        // Two slots by row count, so a verify's `nt` rows and a decode step's one do not evict each other.
         let mut q8 = self.q8.lock().unwrap();
+        let slot = usize::from(n_x > 1);
+        let q8 = &mut q8[slot];
         let mut gate = moe_gate.then(|| self.moe_gate_q8.lock().unwrap());
         let q8 = if let Some(gate) = gate.as_deref_mut() {
             if !same {
@@ -1470,7 +1479,7 @@ impl Backend for Gpu {
     fn name(&self) -> &'static str { "cuda" }
     fn device(&self) -> String { self.ctx.name().unwrap_or_default() }
     fn share(&self) -> anyhow::Result<Box<dyn Backend>> {
-        let q8 = std::sync::Mutex::new((self.stream.alloc_zeros::<u8>(1)?, None));
+        let q8 = std::sync::Mutex::new([(self.stream.alloc_zeros::<u8>(1)?, None), (self.stream.alloc_zeros::<u8>(1)?, None)]);
         let am = self.stream.alloc_zeros(128 * AMAX_PARTS)?;
         let ring = std::sync::Mutex::new((unsafe { self.ctx.alloc_pinned::<u8>(RING)? }, 0, VecDeque::new()));
         let done = self.ctx.new_event(None)?;
@@ -1872,7 +1881,7 @@ impl Backend for Gpu {
 
     fn prequant_gemm_x(&self, w: &GpuTensor, n: usize, x: u64, x_stride: usize) -> anyhow::Result<()> {
         let mut q8 = self.q8.lock().unwrap();
-        self.q8_x(&mut q8, w.ty, w.cols, n, x, x_stride)?;
+        self.q8_x(&mut q8[usize::from(n > 1)], w.ty, w.cols, n, x, x_stride)?;
         Ok(())
     }
 
