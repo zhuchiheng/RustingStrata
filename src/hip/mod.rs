@@ -1730,8 +1730,23 @@ impl Backend for Gpu {
     }
 
     fn qsa_select(&self, q: u64, pool: u64, score: u64, sel: u64, mask: u64, step: u64, r0: usize, rows: usize, nbs: usize, top: usize, sst: usize, mw: usize, win: usize) -> anyhow::Result<()> {
-        launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
-        launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        let prof = crate::gpu_model::pf_prof::active();
+        if prof { self.wait()?; }
+        let t0 = std::time::Instant::now();
+        if crate::cuda::qsa_score_old() || rows < 16 {
+            launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else {
+            launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        }
+        if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
+        // The selection is 51% of a deep prefill chunk here, and the 1024-thread qsa_select is the fastest of the three
+        // on this backend once qsa_score_t feeds it (measured 2026-12-08 at 300K: 275 ms against 633 for the 512-thread
+        // g and 623 for a 256-thread row walk). `STRATA_QSA_SELECT=g` takes the g variant for an A/B.
+        if mw == 0 && rows >= 16 && crate::cuda::qsa_select_hip_mode() == 1 {
+            launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+        } else {
+            launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, win as i32);
+        }
         Ok(())
     }
 

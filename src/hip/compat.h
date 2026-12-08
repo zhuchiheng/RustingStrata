@@ -85,6 +85,23 @@ template <typename T> __device__ __forceinline__ T shfl_up_sync(unsigned, T v, u
 template <typename T> __device__ __forceinline__ T shfl_sync(unsigned, T v, int src, int width = 32) { return __shfl(v, src, width); }
 __device__ __forceinline__ unsigned ballot_sync(unsigned, int predicate) { return (unsigned)__ballot(predicate); }
 __device__ __forceinline__ int any_sync(unsigned, int predicate) { return (int)(__ballot(predicate) != 0); }
+// `__match_any_sync`: the lanes whose value equals this lane's, as a mask. HIP has no intrinsic for it, so it is a
+// ballot a round; each round retires one distinct value. Used by qsa_select_g's histogram, which counts a shared bin
+// once per warp instead of once per element. qsa_select_g is not the kernel HIP's prefill picks by default (the
+// 1024-thread qsa_select is faster there, see docs/HIP.md), but it must compile.
+template <typename T>
+__device__ __forceinline__ unsigned match_any_sync(unsigned mask, T value) {
+    unsigned self = 1u << (threadIdx.x & 31u), seen = 0u;
+    while (true) {
+        unsigned m = __ballot(true) & mask & ~seen;
+        if (!m) return 0u;
+        int leader = __ffs(m) - 1;
+        T theirs = shfl_sync(mask, value, leader);
+        unsigned eq = ballot_sync(mask, theirs == value);
+        if (eq & self) return eq & mask;
+        seen |= eq;
+    }
+}
 typedef _Float16 strata_h2 __attribute__((ext_vector_type(2)));
 __device__ __forceinline__ float fdot2(unsigned a, unsigned b, float c) {
     union { unsigned u; strata_h2 h; } x = {a}, y = {b};
@@ -209,6 +226,7 @@ __device__ __forceinline__ strata_i8 strata_i8_zero() {
 #define __shfl_sync(...) (strata_hip::shfl_sync(__VA_ARGS__))
 #define __ballot_sync(m, p) (strata_hip::ballot_sync((m), (p)))
 #define __any_sync(m, p) (strata_hip::any_sync((m), (p)))
+#define __match_any_sync(m, v) (strata_hip::match_any_sync((m), (v)))
 #ifndef __syncwarp
 #define __syncwarp() (strata_hip::syncwarp())
 #endif

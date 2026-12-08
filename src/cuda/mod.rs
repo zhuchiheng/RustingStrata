@@ -696,6 +696,19 @@ static QSA_SELECT_OLD: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| s
 /// `STRATA_QSA_SELECT_CHECK=1` (prefill chunks only): on the first 64 rows of each chunk, run both
 /// selects on the same scores and print how many rows' cell lists differ.
 static QSA_SELECT_CHECK: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var("STRATA_QSA_SELECT_CHECK").is_ok_and(|v| v == "1"));
+/// `STRATA_QSA_SCORE=old` for the HIP launch path, which picks its own score kernel.
+pub(crate) fn qsa_score_old() -> bool { *QSA_SCORE_OLD }
+/// Which select kernel a HIP prefill chunk takes: 0 the 1024-thread `qsa_select` (the default there), 1
+/// `qsa_select_g`, 2 the 1024-thread `qsa_select`. Measured 2026-12-08 on a 300K prefill: at 512 and 256 threads the
+/// row walk is slower on HIP (633 / 623 ms a chunk against 275 ms for the 1024-thread one, with `qsa_score_t` feeding
+/// all three), so HIP keeps the widest block. The CUDA path is untouched and still reads `QSA_SELECT_OLD` alone.
+pub(crate) fn qsa_select_hip_mode() -> u8 {
+    static MODE: std::sync::LazyLock<u8> = std::sync::LazyLock::new(|| match std::env::var("STRATA_QSA_SELECT").as_deref() {
+        Ok("g") => 1,
+        _ => 0,
+    });
+    *MODE
+}
 static SYNC_EACH: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| std::env::var_os("STRATA_CUDA_SYNC").is_some());
 
 /// `attn_host`: tokens and floats a token (nh * (hd + 2)) its mapped staging holds; queries, partials and positions,
@@ -1413,7 +1426,7 @@ impl Gpu {
         Ok(())
     }
 
-    /// See `QSA_SCORE_CHECK`. Leaves `score` as the old kernel wrote it (the caller then writes the chosen kernel's).
+        /// See `QSA_SCORE_CHECK`. Leaves `score` as the old kernel wrote it (the caller then writes the chosen kernel's).
     fn qsa_score_check(&self, q: u64, pool: u64, score: u64, step: u64, rows: usize, nbs: usize, top: usize) -> anyhow::Result<()> {
         let p0 = self.raw_get::<i32>(step, 1)?[0] as usize;
         let nbm = (p0 + rows) / 4;
