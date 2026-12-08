@@ -1951,9 +1951,21 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// `hc_mix` and the quantization of its output in one launch, as CUDA's `hc_mix_q` does: one warp a block, each
+    /// thread mixes 8 values and quantizes them, four threads to a 32-value scale. Without it the trait's default runs
+    /// `hc_mix` and then `quant_xq`, two launches on every hyper-connection read -- `STRATA_KPROF` counted 260 of each
+    /// on a 300-token reply, 4.4% + 4.6% of the kernel time.
+    ///
+    /// The conditions are the CUDA one's: no mHC mode (`hc & 0x100`), a row that is a whole number of 32-value
+    /// scales, and rows of 8 floats, which `quant8` reads as two `float4`. Otherwise the pair runs as before.
     fn hc_mix_q(&self, xn: u64, g: u64, out: u64, n: usize, hc: usize, nt: usize, xq: u64) -> anyhow::Result<()> {
-        if xq == 0 || n % 32 != 0 { return self.hc_mix(xn, g, out, n, hc, nt).and_then(|_| if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) }); }
-        launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0), xn, g, out, n as i32, hc as i32, xq, nt as i32);
+        let fused = xq != 0 && (hc & 0x100) == 0 && n > 0 && n % 32 == 0 && n % 8 == 0;
+        if !fused {
+            self.hc_mix(xn, g, out, n, hc, nt)?;
+            return if xq != 0 { self.quant_xq(out, n, n, nt, xq) } else { Ok(()) };
+        }
+        launch!(self, "hc_mix_q", cfg((n.div_ceil(256) as u32, nt as u32), 32, 0),
+                xn, g, out, n as i32, hc as i32, xq, nt as i32);
         Ok(())
     }
 
