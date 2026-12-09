@@ -222,7 +222,10 @@ pub struct Hip {
     pub malloc: unsafe extern "C" fn(*mut *mut c_void, usize) -> c_int,
     pub free: unsafe extern "C" fn(*mut c_void) -> c_int,
     pub memset_async: unsafe extern "C" fn(*mut c_void, c_int, usize, Stream) -> c_int,
-    pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
+    /// Kept for completeness: every copy now goes through `memcpy_async` (a blocking `hipMemcpy` costs an
+    /// extra round trip on top of the stream sync the caller needs anyway, see `Gpu::dtoh`).
+     #[allow(dead_code)] // see the note below: kept for the symbol table, nothing calls it now
+   pub memcpy: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int) -> c_int,
     pub memcpy_async: unsafe extern "C" fn(*mut c_void, *const c_void, usize, c_int, Stream) -> c_int,
     pub stream_create: unsafe extern "C" fn(*mut Stream, u32) -> c_int,
     pub stream_sync: unsafe extern "C" fn(Stream) -> c_int,
