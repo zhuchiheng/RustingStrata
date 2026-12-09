@@ -1901,7 +1901,71 @@ impl Backend for Gpu {
         let prof = crate::gpu_model::pf_prof::active();
         if prof { self.wait()?; }
         let t0 = std::time::Instant::now();
-        if crate::cuda::qsa_score_old() || rows < 16 {
+        // `STRATA_QSA_SCORE_CHECK=1`: the numerical guard CUDA runs, which this override used to skip entirely -- the
+        // switch existed but did nothing on HIP, the backend that actually runs here. Inlined rather than shared because
+        // the two backends are different `Gpu` types; the bodies must stay in step.
+        if crate::cuda::qsa_score_check_on() && r0 == 0 && rows >= 64 {
+            self.wait()?;
+            let mut p0b = [0i32; 1];
+            self.dtoh(&Buf::new(step, 4, ()), 0, unsafe { std::slice::from_raw_parts_mut(p0b.as_mut_ptr().cast::<u8>(), 4) })?;
+            let p0 = p0b[0] as usize;
+            let nbm = (p0 + rows) / 4;
+            if nbm > top {
+                let read = |this: &Self| -> anyhow::Result<Vec<f32>> {
+                    let mut v = vec![0f32; rows * nbs];
+                    let b = unsafe { std::slice::from_raw_parts_mut(v.as_mut_ptr().cast::<u8>(), 4 * rows * nbs) };
+                    this.dtoh(&Buf::new(score, 4 * rows * nbs, ()), 0, b)?;
+                    Ok(v)
+                };
+                // The wmma kernel converts the tile's keys to f16 in registers but reads the same f32 pool, so the
+                // comparison against the f32 tiled kernel isolates kernel correctness from the f16 rounding.
+                if crate::cuda::qsa_score_wmma() {
+                    launch!(self, "qsa_score_w", cfg(((nbs.div_ceil(16) as u32).min(4 * self.sms as u32), rows.div_ceil(16) as u32), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+                } else {
+                    launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+                }
+                let new = read(self)?;
+                // one-shot: the value ranges the f16 conversion has to survive
+                if std::env::var_os("STRATA_QSA_WMMA_RANGE").is_some() {
+                    let mut qb = vec![0f32; rows * 4 * 128];
+                    let mut pb = vec![0f32; nbm.min(64) * 128];
+                    let qs = unsafe { std::slice::from_raw_parts_mut(qb.as_mut_ptr().cast::<u8>(), 4 * qb.len()) };
+                    self.dtoh(&Buf::new(q, 4 * qb.len(), ()), 0, qs)?;
+                    let ps = unsafe { std::slice::from_raw_parts_mut(pb.as_mut_ptr().cast::<u8>(), 4 * pb.len()) };
+                    self.dtoh(&Buf::new(pool, 4 * pb.len(), ()), 0, ps)?;
+                    let mx = |v: &[f32]| v.iter().fold(0f32, |a, &x| a.max(x.abs()));
+                    crate::say!("qsa range: q max {:.3e} pool max {:.3e} (f16 tops out at 65504)", mx(&qb), mx(&pb));
+                }
+                launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, 0i32, rows as i32, nbs as i32, top as i32);
+                let old = read(self)?;
+                let (mut mabs, mut mrel, mut diff_rows, mut checked) = (0f32, 0f32, 0usize, 0usize);
+                let topk = |v: &[f32]| -> Vec<usize> {
+                    let mut idx: Vec<usize> = (0..v.len()).collect();
+                    idx.sort_unstable_by(|&a, &b| v[b].partial_cmp(&v[a]).unwrap_or(std::cmp::Ordering::Equal).then(a.cmp(&b)));
+                    idx.truncate(top);
+                    idx.sort_unstable();
+                    idx
+                };
+                for r in 0..rows {
+                    let nb = (p0 + r + 1) / 4;
+                    if nb <= top { continue; }
+                    checked += 1;
+                    let (a, b) = (&new[r * nbs..r * nbs + nb], &old[r * nbs..r * nbs + nb]);
+                    for (x, y) in a.iter().zip(b) {
+                        let d = (x - y).abs();
+                        mabs = mabs.max(d);
+                        if y.abs() > 1e-3 { mrel = mrel.max(d / y.abs()); }
+                    }
+                    if topk(a) != topk(b) { diff_rows += 1; }
+                }
+                crate::say!("qsa_score_check pos {p0} rows {checked} blocks {nbm} top {top}: max abs {mabs:.3e} max rel {mrel:.3e}, rows with a different top-k {diff_rows}");
+            }
+        }
+        if crate::cuda::qsa_score_wmma() && rows >= 16 {
+            // One workgroup a 16-query tile; the block axis walks the pool.
+            let tiles = nbs.div_ceil(16) as u32;
+            launch!(self, "qsa_score_w", cfg((tiles.min(4 * self.sms as u32), rows.div_ceil(16) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
+        } else if crate::cuda::qsa_score_old() || rows < 16 {
             launch!(self, "qsa_score", cfg((64, rows.div_ceil(8) as u32), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         } else {
             launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
