@@ -593,9 +593,19 @@ impl Gpu {
 
     /// Open a `STRATA_KPROF` window: a timing event recorded on the stream before the launch.
     fn kprof_start(&self) -> anyhow::Result<Timed<'_>> {
-        let start = Event::timed(&self.hip)?;
+        // Two events from the pool when it has them, fresh ones otherwise.
+        let (start, end) = KPROF_FREE.with(|f| {
+            let mut f = f.borrow_mut();
+            match (f.pop(), f.pop()) {
+                (Some(a), Some(b)) => (a, b),
+                (a, b) => {
+                    f.extend(a); f.extend(b);
+                    (Event::timed(&self.hip).expect("kprof event"), Event::timed(&self.hip).expect("kprof event"))
+                }
+            }
+        });
         start.record(self.stream)?;
-        Ok(Timed { gpu: self, start, end: Event::timed(&self.hip)? })
+        Ok(Timed { gpu: self, start, end })
     }
 
     fn kprof_stop(&self, t: Timed<'_>, name: &str, c: LaunchConfig) -> anyhow::Result<()> { t.stop(name, c) }
@@ -985,6 +995,10 @@ struct Timed<'a> { gpu: &'a Gpu, start: Event, end: Event }
 /// destroyed by their `Drop` when the pair leaves the queue, which is after `elapsed` has been read.
 struct Pending { start: Event, end: Event, key: String }
 thread_local! { static KPROF_PEND: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// Events taken off the queue by a flush and reused by the next launches: `hipEventCreate`/`hipEventDestroy` per launch
+/// is 100k pairs on a 50k-launch run, and the Vulkan backend's profiler avoids it the same way (a query pool, not a
+/// pair of events a dispatch). This is the pool half of that pattern.
+thread_local! { static KPROF_FREE: std::cell::RefCell<Vec<Event>> = const { std::cell::RefCell::new(Vec::new()) }; }
 /// Launches parked before a flush. One decode step is a few hundred, so this keeps the queue bounded without
 /// synchronizing more than a handful of times a step.
 const KPROF_FLUSH: usize = 512;
@@ -1024,6 +1038,11 @@ fn kprof_flush() -> anyhow::Result<()> {
     }
     let done: u64 = m.values().map(|v| v.1).sum();
     drop(m);
+    // Recycle: the events are no longer recording anything we need.
+    KPROF_FREE.with(|f| {
+        let mut f = f.borrow_mut();
+        for p in batch { f.push(p.start); f.push(p.end); }
+    });
     // A KPROF run is usually stopped with taskkill, which skips `Drop`; print as it goes so the table is never lost.
     if done % 5000 < KPROF_FLUSH as u64 { kprof_dump(); }
     Ok(())
