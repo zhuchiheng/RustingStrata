@@ -1437,6 +1437,34 @@ impl Backend for Gpu {
         self.gemvq(w, x, x_stride, 0, y, y_stride, nt)
     }
 
+    /// Indexed-row GEMV, as CUDA's: `y[t * n_rows + i] = W[ids[i]] x[t]`, four inputs a launch. The MTP draft head's
+    /// shortlist (`build_shortlist`) needs this -- it reads a few dozen rows of the 124k-row output instead of all of
+    /// them -- and without it the shortlist is never built on this backend at all.
+    fn supports_gemv_rows(&self) -> bool { true }
+
+    fn gemv_rows(&self, w: &GpuTensor, x: u64, ids: u64, n_rows: usize, y: u64) -> anyhow::Result<()> {
+        self.gemv_rows_n(w, x, w.cols, 0, ids, n_rows, y, 1)
+    }
+
+    fn gemv_rows_n(&self, w: &GpuTensor, x: u64, x_stride: usize, xq: u64, ids: u64, n_rows: usize, y: u64,
+                   nt: usize) -> anyhow::Result<()> {
+        if Self::float_ty(w.ty) { bail!("gemv_rows: float weights unsupported"); }
+        if nt == 0 { bail!("gemv_rows_n: no inputs"); }
+        if n_rows == 0 { return Ok(()); }
+        let (ncols, kn) = Self::gemv_cols("gemvr", w.ty, w.cols)?;
+        let (mut c, rpw) = self.gemv_cfg(w.ty, n_rows, w.cols, 1);
+        let per = c.shared_mem_bytes;
+        for t0 in (0..nt).step_by(4) {
+            let n = (nt - t0).min(4);
+            let (xt, yt) = (x + 4 * (t0 * x_stride) as u64, y + 4 * (t0 * n_rows) as u64);
+            let (xqt, xdo) = if xq == 0 { (0, 0) } else { (xq + (t0 * w.cols) as u64, ((nt - t0) * w.cols + t0 * w.cols / 8) as i64) };
+            c.shared_mem_bytes = if xq == 0 { per * n as u32 } else { 0 };
+            if c.shared_mem_bytes as usize > self.max_smem { bail!("gemv_rows: {} columns need {} B of shared memory", w.cols, c.shared_mem_bytes); }
+            launch!(self, &kn, c, w.ptr, ids, xt, x_stride as i32, yt, n_rows as i32, ncols, rpw, n as i32, xqt, xdo, w.scale);
+        }
+        Ok(())
+    }
+
     /// `gemvn` with `hc_silu` folded into its store (see `gemv_silu`); `kernels.cu` reads `act == (signed char*)1`
     /// the same way for the nt-token kernel, so the speculative verify stops paying a separate `hc_silu` launch.
     fn gemvn_silu(&self, w: &GpuTensor, x: u64, x_stride: usize, y: u64, y_stride: usize, nt: usize,

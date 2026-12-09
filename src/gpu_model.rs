@@ -507,12 +507,27 @@ pub(crate) fn dflash_check(m: &Model, dc: &crate::config::DFlashConfig) -> anyho
     Ok(())
 }
 
+/// The character ranges a Chinese, Japanese or Korean reply is written in: the ideograph blocks, the compatibility
+/// ideographs, and the half-width/full-width and CJK punctuation forms.
+fn is_cjk(u: u32) -> bool {
+    (0x3000..=0x303F).contains(&u)      // CJK punctuation
+        || (0x3040..=0x30FF).contains(&u)  // hiragana, katakana
+        || (0x3400..=0x4DBF).contains(&u)  // extension A
+        || (0x4E00..=0x9FFF).contains(&u)  // unified ideographs
+        || (0xAC00..=0xD7AF).contains(&u)  // hangul syllables
+        || (0xF900..=0xFAFF).contains(&u)  // compatibility ideographs
+        || (0xFF00..=0xFFEF).contains(&u)  // half/full-width forms
+}
+
 fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> anyhow::Result<Option<Shortlist>> {
-    if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { return Ok(None); }
+    let why = |r: &str| { crate::detail!("shortlist: skipped ({r})"); };
+    if std::env::var_os("STRATA_MTP_FULL_VOCAB").is_some() { why("STRATA_MTP_FULL_VOCAB"); return Ok(None); }
     let c = &m.cfg;
-    if c.n_vocab <= 65536 || !gpu.supports_gemv_rows() { return Ok(None); }
-    let Some(out) = output else { return Ok(None); };
-    if out.ty.float_x() { return Ok(None); }
+    if c.n_vocab <= 65536 { why("vocab <= 65536"); return Ok(None); }
+    if !gpu.supports_gemv_rows() { why("backend has no gemv_rows"); return Ok(None); }
+    let Some(out) = output else { why("no output tensor on this part"); return Ok(None); };
+    if out.ty.float_x() { why("output is a float type"); return Ok(None); }
+    let cjk = std::env::var("STRATA_SHORTLIST_CJK").map(|v| v != "0").unwrap_or(true);
     let Ok(crate::gguf::Value::Arr(arr)) = m.w.g.get("tokenizer.ggml.tokens") else { return Ok(None); };
     if arr.len() != c.n_vocab { return Ok(None); }
 
@@ -543,8 +558,18 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
             || matches!(s, "<think>" | "</think>")
             || {
                 let raw = decode_bpe(s);
+                // Latin, Greek, Cyrillic, punctuation and symbols, plus the CJK ranges a Chinese reply actually
+                // uses: the ideographs (0x4E00..=0x9FFF), the compatibility set, and half/full-width forms.
+                // Without them every Chinese token is excluded and a Chinese reply falls back to whatever Latin
+                // and punctuation happen to be in the set (measured 54.5% acceptance against 87.9% on English).
+                // STRATA_SHORTLIST_CJK=0 restores the Latin-only set for an A/B.
                 match std::str::from_utf8(&raw) {
-                    Ok(txt) => txt.chars().all(|ch| (ch as u32) <= 0x03FF || (0x2000..=0x2BFF).contains(&(ch as u32))),
+                    Ok(txt) => txt.chars().all(|ch| {
+                        let u = ch as u32;
+                        u <= 0x03FF
+                            || (0x2000..=0x2BFF).contains(&u)
+                            || (cjk && (is_cjk(u)))
+                    }),
                     Err(_) => raw.len() <= 2,
                 }
             };
@@ -553,6 +578,8 @@ fn build_shortlist(m: &Model, gpu: &dyn Backend, output: Option<&GpuTensor>) -> 
             in_set[i] = true;
         }
     }
+    crate::say!("shortlist: {} of {} tokens (CJK {}), for the draft head", ids.len(), c.n_vocab,
+                if cjk { "included" } else { "excluded" });
     if ids.is_empty() || ids.len() >= c.n_vocab * 4 / 5 { return Ok(None); }
     let gpu_ids: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
     let buf = gpu.zeros::<i32>(gpu_ids.len())?;
@@ -1736,6 +1763,9 @@ impl<'a> GpuModel<'a> {
                 if !sl.in_set.get(tok as usize).copied().unwrap_or(false) {
                     oob += 1;
                     if oob > 4 {
+                        if std::env::var_os("STRATA_SHORT_DEBUG").is_some() {
+                            crate::say!("shortlist: turned off after {} tokens out of set (token {tok})", oob);
+                        }
                         use_c.set(false);
                         break;
                     }
