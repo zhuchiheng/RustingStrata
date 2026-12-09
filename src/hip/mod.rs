@@ -1249,12 +1249,25 @@ impl Backend for Gpu {
     fn main_mark(&self) -> anyhow::Result<usize> { self.mark(self.stream) }
     fn side_waits(&self, m: usize) -> anyhow::Result<()> { self.wait_mark(self.side, m) }
 
+    /// Blocking device-to-host copy: the bytes are in `dst` when this returns.
+    ///
+    /// Two things used to be paid here and only one of them is needed. `self.wait()` synchronizes BOTH streams, and
+    /// then `hipMemcpy` does a synchronous copy -- three round trips for what the decode path reads back per token is
+    /// sixteen bytes (`get::<i32>(&t.amax, 0, nt)`). Now the copy is `hipMemcpyAsync` on the stream that produced the
+    /// data, and one `hipStreamSynchronize` on that stream orders it. The side stream is not waited on: nothing this
+    /// copy depends on runs there, and waiting for it made every read-back cost whatever a concurrent side-stream op
+    /// still had queued.
+    ///
+    /// The other half of the reason is `finish()`: when experts are not all resident, `gpu.stalled()` is true and the
+    /// caller loops through another forward, each iteration reading `amax` back through here. Under that loop the old
+    /// shape paid six stream synchronizations a token instead of two.
     fn dtoh(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
         anyhow::ensure!(off + dst.len() <= src.len(), "dtoh: {} bytes at {off} from {}", dst.len(), src.len());
-        self.wait()?;
-        let r = unsafe { (self.hip.memcpy)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void, dst.len(),
-                                           ffi::MEMCPY_D2H) };
-        self.hip.check(r, "hipMemcpyAsync(dtoh)")
+        let st = if self.beside.load(std::sync::atomic::Ordering::Relaxed) { self.side } else { self.stream };
+        let r = unsafe { (self.hip.memcpy_async)(dst.as_mut_ptr().cast(), (src.addr() + off as u64) as *const c_void,
+                                                dst.len(), ffi::MEMCPY_D2H, st) };
+        self.hip.check(r, "hipMemcpyAsync(dtoh)")?;
+        self.hip.check(unsafe { (self.hip.stream_sync)(st) }, "hipStreamSynchronize(dtoh)")
     }
 
     fn dtoh_async(&self, src: &Buf, off: usize, dst: &mut [u8]) -> anyhow::Result<()> {
