@@ -645,12 +645,12 @@ pub fn warn_compressed_fs(path: &std::path::Path) {
 /// (issue #132). `STRATA_DIRECT_ROWS=1` reads this way on any file system, `0` never; by default on ZFS when the model
 /// does not fit in RAM (when it fits, the preload keeps the table in the page cache).
 // Only Linux opens one (O_DIRECT); elsewhere `open` returns `None`.
-#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+#[cfg_attr(not(any(target_os = "linux", windows)), allow(dead_code))]
 pub struct DirectRows { f: std::fs::File, at: u64, row: usize }
 
 impl DirectRows {
     /// For the table at byte `at` of `path`, `row` bytes a row.
-    #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+    #[cfg_attr(not(any(target_os = "linux", windows)), allow(unused_variables))]
     pub fn open(path: &std::path::Path, at: u64, row: usize) -> Option<DirectRows> {
         let on = match std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() {
             Some("0") => false,
@@ -659,6 +659,21 @@ impl DirectRows {
                 .is_some_and(|(p, m)| fs_type_in(&p, &m) == Some("zfs")),
         };
         if !on { return None; }
+        // Windows has no O_DIRECT and no madvise, so nothing here suppresses the map's readahead by itself. What it DOES
+        // have is pread (`seek_read`) on a plain file handle: a row read that way never touches the mapped range, so the
+        // kernel has nothing to read ahead of. That is the missing half of `random_access` on this platform (§L20.1),
+        // where every madvise call is a no-op (`madvise` above). Opt-in: STRATA_DIRECT_ROWS=1.
+        #[cfg(windows)]
+        {
+            if std::env::var("STRATA_DIRECT_ROWS").ok().as_deref() != Some("1") { return None; }
+            match std::fs::File::open(path) {
+                Ok(f) => {
+                    crate::say!("reading rows of {} with seek_read (STRATA_DIRECT_ROWS=1)", path.display());
+                    return Some(DirectRows { f, at, row });
+                }
+                Err(e) => crate::say!("opening {} for row reads: {e}; its rows are read through the map", path.display()),
+            }
+        }
         #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -697,7 +712,20 @@ impl DirectRows {
             }
             Ok(&buf[s + start..s + start + self.row])
         }
-        #[cfg(not(unix))]
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::FileExt;
+            let o = self.at + (r * self.row) as u64;
+            buf.resize(self.row, 0);
+            let mut n = 0;
+            while n < self.row {
+                let k = self.f.seek_read(&mut buf[n..], o + n as u64)?;
+                if k == 0 { return Err(std::io::ErrorKind::UnexpectedEof.into()); }
+                n += k;
+            }
+            Ok(&buf[..self.row])
+        }
+        #[cfg(not(any(unix, windows)))]
         { let _ = (r, buf); Err(std::io::ErrorKind::Unsupported.into()) }
     }
 }
