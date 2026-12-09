@@ -35,6 +35,7 @@ static KPROF_T: std::sync::Mutex<std::collections::BTreeMap<String, (f64, u64)>>
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 fn kprof_dump() {
+    let _ = kprof_flush();
     let t = KPROF_T.lock().unwrap();
     if t.is_empty() { return; }
     let mut v: Vec<_> = t.iter().collect();
@@ -972,26 +973,60 @@ impl Event {
 /// Two timing-enabled events around one kernel, for `STRATA_KPROF` (`hipEventElapsedTime` needs them enabled).
 struct Timed<'a> { gpu: &'a Gpu, start: Event, end: Event }
 
+/// A finished launch whose elapsed time has not been read yet: the events stay alive until `kprof_flush` reads them.
+///
+/// `Timed::stop` used to `hipEventSynchronize` after every launch. That is the wrong shape for this measurement: the
+/// point of the profiler is to say where a token's milliseconds go, and a synchronize after every launch serializes
+/// exactly the gaps between kernels that a decode step is made of. Radiance's `kbench_timer.cpp:177-181` reads its
+/// queue-level timestamps after the fact for the same reason, and their `trace.sh:9-11` names the same symptom: the
+/// more launches a step has, the shorter each kernel looks and the larger the sync cost's share of what is reported.
+///
+/// So: record the end event, park the pair, and let `kprof_flush` synchronize once over the batch. The events are
+/// destroyed by their `Drop` when the pair leaves the queue, which is after `elapsed` has been read.
+struct Pending { start: Event, end: Event, key: String }
+thread_local! { static KPROF_PEND: std::cell::RefCell<Vec<Pending>> = const { std::cell::RefCell::new(Vec::new()) }; }
+/// Launches parked before a flush. One decode step is a few hundred, so this keeps the queue bounded without
+/// synchronizing more than a handful of times a step.
+const KPROF_FLUSH: usize = 512;
+
 impl Timed<'_> {
-    /// Record the closing event, wait for it, and fold the difference into the per-kernel table.
+    /// Record the closing event and park the pair. No synchronization here -- see `Pending`.
     fn stop(self, name: &str, c: LaunchConfig) -> anyhow::Result<()> {
         let hip = self.gpu.hip.clone();
         hip.check(unsafe { (hip.event_record)(self.end.ev, self.gpu.stream) }, "hipEventRecord(end)")?;
-        hip.check(unsafe { (hip.event_sync)(self.end.ev) }, "hipEventSynchronize(timed)")?;
-        let mut ms = 0f32;
-        hip.check(unsafe { (hip.event_elapsed)(&mut ms, self.start.ev, self.end.ev) }, "hipEventElapsedTime")?;
         let key = format!("{} g{}x{}z{} b{}", name, c.grid_dim.0, c.grid_dim.1, c.grid_dim.2, c.block_dim.0);
-        let done = {
-            let mut m = KPROF_T.lock().unwrap();
-            let e = m.entry(key).or_insert((0.0, 0));
-            e.0 += ms as f64;
-            e.1 += 1;
-            m.values().map(|v| v.1).sum::<u64>()
-        };
-        // A KPROF run is usually stopped with taskkill, which skips `Drop`; print as it goes so the table is never lost.
-        if done % 5000 < 2000 && done > 0 { kprof_dump(); }
+        let n = KPROF_PEND.with(|q| {
+            let mut q = q.borrow_mut();
+            q.push(Pending { start: self.start, end: self.end, key });
+            q.len()
+        });
+        if n >= KPROF_FLUSH { kprof_flush()?; }
         Ok(())
     }
+}
+
+/// Synchronize once, read every parked pair's elapsed time, and fold them into the table.
+fn kprof_flush() -> anyhow::Result<()> {
+    let batch: Vec<Pending> = KPROF_PEND.with(|q| std::mem::take(&mut *q.borrow_mut()));
+    if batch.is_empty() { return Ok(()); }
+    let hip = batch[0].start.hip.clone();
+    // One synchronize for the batch: every end event is on the same stream, so waiting for the last covers all.
+    for p in &batch {
+        hip.check(unsafe { (hip.event_sync)(p.end.ev) }, "hipEventSynchronize(flush)")?;
+    }
+    let mut m = KPROF_T.lock().unwrap();
+    for p in &batch {
+        let mut ms = 0f32;
+        hip.check(unsafe { (hip.event_elapsed)(&mut ms, p.start.ev, p.end.ev) }, "hipEventElapsedTime")?;
+        let e = m.entry(p.key.clone()).or_insert((0.0, 0));
+        e.0 += ms as f64;
+        e.1 += 1;
+    }
+    let done: u64 = m.values().map(|v| v.1).sum();
+    drop(m);
+    // A KPROF run is usually stopped with taskkill, which skips `Drop`; print as it goes so the table is never lost.
+    if done % 5000 < KPROF_FLUSH as u64 { kprof_dump(); }
+    Ok(())
 }
 
 impl Drop for Event {
