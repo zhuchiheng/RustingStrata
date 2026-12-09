@@ -623,7 +623,19 @@ impl Gpu {
         // From a range `pin_host` registered the DMA reads `src` itself: no host copy through the ring, which runs
         // at ~9 GB/s on one thread where the link takes 14 GB/s (prefill's expert staging).
         let (s0, s1) = (src.as_ptr() as usize, src.as_ptr() as usize + src.len());
-        if src.len() < RING_MIN || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b) {
+        // A small copy from ordinary heap memory is the worst case for `hipMemcpyAsync`: the source is pageable, so the
+        // runtime stages it through its own pinned buffer and the call returns only when that has finished. The
+        // embedding path does two of these a token (`put_embed`), and `STRATA_VK_PROF` measured them at 7.5 ms against
+        // Vulkan's 3.3 ms on the same code -- the per-token host-to-device step was 2.3x slower here.
+        //
+        // Routing them through the pinned ring instead makes the DMA read pinned memory, which is what the ring exists
+        // for; the host copy into the ring is a 32 KB memcpy, microseconds. `STRATA_SMALL_PUT_RING=0` keeps the old
+        // behaviour for an A/B.
+        let small_via_ring = src.len() < RING_MIN
+            && std::env::var_os("STRATA_SMALL_PUT_RING").is_none_or(|v| v != "0");
+        if (src.len() < RING_MIN && !small_via_ring)
+            || self.pinned.read().unwrap().iter().any(|&(a, b, _, _)| a <= s0 && s1 <= b)
+        {
             let r = unsafe { (self.hip.memcpy_async)((dst.addr() + off as u64) as *mut c_void, src.as_ptr().cast(), src.len(),
                                                      ffi::MEMCPY_H2D, stream) };
             return self.hip.check(r, "hipMemcpyAsync(htod)");
