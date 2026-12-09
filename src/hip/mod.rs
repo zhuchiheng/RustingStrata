@@ -1421,6 +1421,23 @@ impl Backend for Gpu {
         Ok(())
     }
 
+    /// `gemv` with `hc_silu` folded into its store.
+    ///
+    /// The integer GEMV already carries the `hsc` argument (`gemv_row_q` stores
+    /// `silu(v * hsc)` when it is non-zero), and this backend was passing 0 there, so every hyper-connection read ran
+    /// `gemv` and then `hc_silu` as two launches. `STRATA_KPROF` counted 744 `hc_silu` launches against 744 `hc_mix_q`
+    /// on a 300-token reply, 1.9% of the kernel time; folding it halves those launches.
+    ///
+    /// Only the float types are refused: their GEMV has no `hsc`. Everything else takes the same path as `gemv` with
+    /// `hsc = scale`.
+    fn gemv_silu(&self, w: &GpuTensor, x: u64, y: u64, scale: f32) -> anyhow::Result<bool> {
+        if Self::float_ty(w.ty) || scale == 0.0 { return Ok(false); }
+        let (ncols, kn) = Self::gemv_cols("gemv", w.ty, w.cols)?;
+        let (c, rpw) = self.gemv_cfg(w.ty, w.rows, w.cols, 1);
+        launch!(self, &kn, c, w.ptr, x, y, w.rows as i32, ncols, rpw, 0u64, 0i64, 0i64, 0i32, w.scale, 1.0f32, scale);
+        Ok(true)
+    }
+
     fn gemvq2_silu(&self, a: &GpuTensor, b: &GpuTensor, x: u64, ya: u64, yb: u64, sc: f32) -> anyhow::Result<bool> {
         // `gemvq2` of one token with hc_silu fused into the store of `a` (the kernel's hsc, blockIdx.z 0 only): the
         // quantized store applies silu(y * sc) to the y it would store, so the bits are those of the two kernels.
