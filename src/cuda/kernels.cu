@@ -7763,6 +7763,103 @@ extern "C" __global__ void __launch_bounds__(256) qsa_score_t(const float* q, co
     }
 }
 
+// ---- QSA score on the matrix cores (STRATA_QSA_SCORE=wmma) ----
+//
+// The same score as `qsa_score_t`, as a 16x16x16 tile product. Ported from Radiance's
+// `libhalo/halo_qsa_score_bf16.hip` matrix form (Apache-2.0), whose geometry matches ours exactly:
+// QSA_D = 128 = 8 x 16, QSA_H = 4, so one head's 16 queries x 16 blocks is eight WMMA steps over the
+// k dimension. They measured M=2048 at 27.7 -> 1.36 ms (20x) against their scalar form; we sit at
+// rows <= 64, inside their 16-20x band.
+//
+// **They use bf16; we use f16.** bf16 has 7 mantissa bits and this score is `relu(q . k)` on
+// rms-normed vectors, where a dot can land near zero and lose all its relative precision: a CPU
+// simulation on unit-norm vectors gave bf16 0.18% of the top-512 blocks differing per row and f16
+// 0.006% (one row in 64), with the worst relative score error 5.4e-1 against 3.3e-2. `strata_wmma`
+// is the f16 form (`v_wmma_f32_16x16x16_f16`), so f16 costs nothing to use.
+//
+// The pool is written by `qsa_pool_w` as f16 halves. That halves its VRAM (ctx * 128 * 2 B instead
+// of 4) and halves the bandwidth of the hot read, which is the same change Radiance made.
+//
+// Layout: A = the tile's 16 blocks' keys (lane l holds block b0 + (l & 15), all 16 k of one step);
+// B = the tile's 16 query vectors of one head (lane l holds query m0 + (l & 15)). D: lane l, slot e
+// is block b0 + 2e + (l >> 4) against query m0 + (l & 15) -- `STRATA_WMMA_ROW` -- which is the
+// strided store Radiance describes for gfx1151.
+#define QSW_Q 16
+// Takes the pool as f32 and converts the tile's 16 keys to f16 in registers: that keeps one pool format in VRAM
+// (so `qsa_score_t` and this kernel can be compared on identical input, which is what the numerical guard does) and
+// costs 16 x 128 conversions a tile, against the 16 x 128 x 8-step product the tile performs.
+extern "C" __global__ void __launch_bounds__(256) qsa_score_w(const float* q, const float* pool, float* score,
+                                                             const int* step, int r0, int rows, int nbs, int top) {
+#if STRATA_WMMA
+    const int lane = threadIdx.x & 31, wave = threadIdx.x >> 5, col = lane & 15, half = lane >> 4;
+    const int m0 = (int)blockIdx.y * QSW_Q;
+    if (m0 >= rows) return;
+    const int p0 = step[0] + r0, nbm = (p0 + rows) / 4;
+    if (nbm <= top) return;
+    const float inv = 1.0f / sqrtf((float)QSA_D);
+
+    // B operand: query vector of head h for the tile's 16 rows, 8 k steps of 16.
+    strata_hip::strata_hk qf[QSA_H][8];
+    {
+        const int qr = m0 + col < rows ? m0 + col : rows - 1;
+        const float* qp = q + (size_t)qr * QSA_H * QSA_D;
+#pragma unroll
+        for (int h = 0; h < QSA_H; h++)
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+                _Float16 hv[16];
+#pragma unroll
+                for (int i = 0; i < 16; i++) hv[i] = (_Float16)qp[h * QSA_D + ks * 16 + i];
+                qf[h][ks] = strata_hip::strata_ld_wmma((const unsigned short*)hv);
+            }
+    }
+
+    for (int b0 = (int)blockIdx.x * QSW_Q; b0 < nbm; b0 += gridDim.x * QSW_Q) {
+        // A operand: block b0 + col's pooled key.
+        const int b = b0 + col;
+        strata_hip::strata_hk kf[8];
+        {
+            const float* kp = pool + (size_t)(b < nbm ? b : 0) * QSA_D;
+#pragma unroll
+            for (int ks = 0; ks < 8; ks++) {
+                // Convert to halves in a local array, then take the fragment the same way strata_ld_wmma does,
+                // so this kernel's fragment layout cannot drift from the rest of the file's.
+                _Float16 hv[16];
+#pragma unroll
+                for (int i = 0; i < 16; i++) hv[i] = (_Float16)kp[ks * 16 + i];
+                kf[ks] = strata_hip::strata_ld_wmma((const unsigned short*)hv);
+            }
+        }
+        strata_hip::strata_f8 acc[QSA_H];
+#pragma unroll
+        for (int h = 0; h < QSA_H; h++) {
+#pragma unroll
+            for (int e = 0; e < 8; e++) acc[h][e] = 0.0f;
+        }
+#pragma unroll
+        for (int ks = 0; ks < 8; ks++)
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) acc[h] = strata_hip::strata_wmma(kf[ks], qf[h][ks], acc[h]);
+
+        // Store: this lane's query is m0 + col, against blocks b0 + 2e + half.
+        const int r = m0 + col;
+        if (r >= rows) continue;
+        const int nb = (p0 + r + 1) / 4;
+        if (nb <= top) continue;
+        float* op = score + (size_t)r * nbs + b0;
+#pragma unroll
+        for (int e = 0; e < 8; e++) {
+            const int bb = 2 * e + half;
+            if (b0 + bb >= nb) continue;
+            float s = 0.0f;
+#pragma unroll
+            for (int h = 0; h < QSA_H; h++) s += fmaxf(acc[h][e], 0.0f);
+            op[bb] = s * inv;
+        }
+    }
+#endif
+}
+
 // Exclusive prefix sum over the block (1024 threads); `tot` gets the total.
 __device__ int block_scan(int v, int* tot) {
     __shared__ int ws[32];
