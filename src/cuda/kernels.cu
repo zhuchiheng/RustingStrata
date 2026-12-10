@@ -4443,6 +4443,153 @@ extern "C" __global__ void __launch_bounds__(256, 5) deltanet_seq(const float* y
     for (int i = 0; i < 4; i++) row[s + L * i] = make_float4(r[4 * i], r[4 * i + 1], r[4 * i + 2], r[4 * i + 3]);
 }
 
+// ---- Gated DeltaNet, chunked (STRATA_GDN_CHUNK=C) ----
+//
+// `deltanet_seq` walks a chunk's T tokens one at a time and measured 2604 us a call at 64K, while its arithmetic is
+// worth about 0.1 ms of fp32 -- it waits on the recurrence. This is the FLA chunked form (the algebra Radiance's
+// `libhalo/halo_gdn_chunk_scan.hip` header writes out), in f32 on the scalar pipe: the same state, C tokens at a
+// time, with the intra-chunk coupling solved as a small triangular system instead of a serial walk.
+//
+// Per chunk of n tokens, with G[j] = sum_{i<=j} g_i (the CUMSUM of the per-step log-decay -- FLA's `g` is already a
+// cumsum; feeding per-step values is the first mistake `tests/chunked_gdn.rs` catches):
+//
+//   ge[j] = e^{G[j]}   gs[j] = e^{G[n-1] - G[j]}        both in (0, 1]
+//   U  = K @ S                                        [n][dv], S the state at the chunk start
+//   W  = V - ge * U                                   no beta here
+//   M  = I + strict_lower,  M[i][j] = beta_i e^{G_i - G_j} (k_i . k_j)   for j < i
+//   D  = M^{-1} diag(beta) W                          forward substitution, this is V'
+//   P  = Q @ K^T,  sA[i][j] = scale e^{G_i - G_j} P[i][j]  (j <= i)
+//   O  = scale * ge * (Q @ S) + sA @ D
+//   S  = e^{G[n-1]} S + D^T @ (gs * K)
+//
+// **The decay invariant** (Radiance's header, and the reason this is not written the obvious way): a real prefill
+// chunk's gate span reaches 558 nats, so splitting an exponent about a per-chunk reference overflows fp32 on one side
+// and underflows on the other for ANY reference. Only e^{G_i - G_j} with j <= i, and e^{G_last - G_j}, are used, and
+// both are in (0, 1].
+//
+// Geometry: grid = (nv, dv / (8*rows)), block = 256, same as `deltanet_seq`, so the host side is unchanged.
+//
+// Snapshots (`nsnap` > 0, the per-token states a speculative rollback needs) are NOT produced here: a chunked pass
+// only forms the state at chunk boundaries, and replaying inside the chunk to recover each token's state costs the
+// serial walk it is meant to replace. The host keeps `deltanet_seq` for that case.
+// rows = 512 / dk rows of state per warp; the state of this block is dk x (8*rows) floats in shared memory.
+template <int C>
+__device__ __forceinline__ void deltanet_chunk_body(const float* y, float* S, const float* beta, const float* g, float* o,
+                                                    int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych,
+                                                    float* snap, int nsnap, const float* dtb, const float* ga, const u64* tab) {
+    extern __shared__ float sm[];
+    const int rows = 8 * (32 / (dk >> 4));          // rows of state this block owns (8*R)
+    float* sS = sm;                                  // [dk][rows] the state
+    float* sK = sS + dk * rows;                      // [C][dk]
+    float* sQ = sK + C * dk;                         // [C][dk]
+    float* sV = sQ + C * dk;                         // [C][rows]
+    float* sD = sV + C * rows;                       // [C][rows]  V' / D
+    float* sM = sD + C * rows;                       // [C][C]     M and its solve
+    float* sA = sM + C * C;                          // [C][C]     sA
+    float* sG = sA + C * C;                          // [C]        cumulative gate
+    float* sB = sG + C;                              // [C]        beta
+    if (tab) {
+        size_t r = blockIdx.z;
+        S = (float*)tab[2 * r + 1]; y += r * ych; beta += r * nv; g += r * nv; o += r * nv * dv;
+    }
+    const int vh = blockIdx.x, kh = ilv ? vh / (nv / nk) : vh % nk;
+    const int jb = blockIdx.y * rows, tid = threadIdx.x;
+    // Load this block's state: dk x rows floats.
+    for (int i = tid; i < dk * rows; i += blockDim.x) sS[i] = S[(size_t)vh * dv * dk + jb * dk + i];
+    __syncthreads();
+    for (int t0 = 0; t0 < T; t0 += C) {
+        const int n = min(C, T - t0);
+        __syncthreads();
+        // Stage K, Q, V and the gates of this chunk.
+        for (int i = tid; i < n * dk; i += blockDim.x) {
+            int tt = i / dk, d = i % dk;
+            const float* yt = y + (size_t)(t0 + tt) * ych;
+            sK[i] = yt[nk * dk + kh * dk + d];       // k
+            sQ[i] = yt[kh * dk + d];                 // q
+        }
+        for (int i = tid; i < n * rows; i += blockDim.x) {
+            int tt = i / rows, r = i % rows;
+            sV[i] = y[(size_t)(t0 + tt) * ych + 2 * nk * dk + vh * dv + jb + r];
+        }
+        if (tid < n) {
+            float gv = g[(t0 + tid) * nv + vh];
+            float bt = beta[(t0 + tid) * nv + vh];
+            if (dtb) { gv = softplus(gv + dtb[vh]) * ga[vh]; bt = sigmoid(bt); }
+            sG[tid] = gv;
+            sB[tid] = bt;
+        }
+        __syncthreads();
+        // G becomes the cumsum. One thread, serial: n <= C = 16 and it is a handful of adds.
+        if (tid == 0) { float acc = 0.0f; for (int j = 0; j < n; j++) { acc += sG[j]; sG[j] = acc; } }
+        __syncthreads();
+        const float glast = sG[n - 1];
+        // U = K @ S  -> [n][rows]; W = V - ge*U stored into sD for now.
+        for (int i = tid; i < n * rows; i += blockDim.x) {
+            int tt = i / rows, r = i % rows;
+            float acc = 0.0f;
+            for (int d = 0; d < dk; d++) acc += sK[tt * dk + d] * sS[d * rows + r];
+            sD[i] = sV[i] - expf(sG[tt]) * acc;       // W
+        }
+        // M = I + strict_lower with M[i][j] = beta_i e^{G_i-G_j} (k_i.k_j); the diagonal stays 1.
+        for (int i = tid; i < n * n; i += blockDim.x) {
+            int a = i / n, b = i % n;
+            float v = (a == b) ? 1.0f : 0.0f;
+            if (b < a) {
+                float kk = 0.0f;
+                for (int d = 0; d < dk; d++) kk += sK[a * dk + d] * sK[b * dk + d];
+                v = sB[a] * expf(sG[a] - sG[b]) * kk;
+            }
+            sM[i] = v;
+        }
+        __syncthreads();
+        // D = M^{-1} diag(beta) W, forward substitution column by column.
+        for (int r = tid; r < rows; r += blockDim.x) {
+            for (int a = 0; a < n; a++) {
+                float acc = sB[a] * sD[a * rows + r];
+                for (int b = 0; b < a; b++) acc -= sM[a * n + b] * sD[b * rows + r];
+                sD[a * rows + r] = acc;              // sD now holds D (== V')
+            }
+        }
+        __syncthreads();
+        // sA[i][j] = scale e^{G_i-G_j} (q_i . k_j) for j <= i, then O = scale*ge*(Q@S) + sA@D.
+        for (int i = tid; i < n * n; i += blockDim.x) {
+            int a = i / n, b = i % n;
+            float v = 0.0f;
+            if (b <= a) {
+                float p = 0.0f;
+                for (int d = 0; d < dk; d++) p += sQ[a * dk + d] * sK[b * dk + d];
+                v = scale * expf(sG[a] - sG[b]) * p;
+            }
+            sA[i] = v;
+        }
+        __syncthreads();
+        for (int i = tid; i < n * rows; i += blockDim.x) {
+            int tt = i / rows, r = i % rows;
+            float qs = 0.0f;
+            for (int d = 0; d < dk; d++) qs += sQ[tt * dk + d] * sS[d * rows + r];
+            float acc = scale * expf(sG[tt]) * qs;
+            for (int b = 0; b <= tt; b++) acc += sA[tt * n + b] * sD[b * rows + r];
+            if (o) o[(size_t)(t0 + tt) * nv * dv + vh * dv + jb + r] = acc;
+        }
+        // S = e^{G_last} S + D^T (gs * K)
+        for (int i = tid; i < dk * rows; i += blockDim.x) {
+            int d = i / rows, r = i % rows;
+            float acc = expf(glast) * sS[i];
+            for (int b = 0; b < n; b++) acc += sD[b * rows + r] * expf(glast - sG[b]) * sK[b * dk + d];
+            sS[i] = acc;
+        }
+        __syncthreads();
+    }
+    if (!o) { /* state only */ }
+    for (int i = tid; i < dk * rows; i += blockDim.x) S[(size_t)vh * dv * dk + jb * dk + i] = sS[i];
+}
+
+extern "C" __global__ void __launch_bounds__(256) deltanet_chunk16(const float* y, float* S, const float* beta, const float* g, float* o,
+                                        int nk, int nv, int ilv, int dk, int dv, float scale, int T, int ych, float* snap, int nsnap,
+                                        const float* dtb, const float* ga, const u64* tab) {
+    deltanet_chunk_body<16>(y, S, beta, g, o, nk, nv, ilv, dk, dv, scale, T, ych, snap, nsnap, dtb, ga, tab);
+}
+
 // grid = heads: out = rmsnorm(o_h) * w * silu(z_h) (sigmoid(z_h) when sig), in place on o. xq not null: also quant_xq's layout of out (heads of
 // a token are contiguous, so its rows are tokens) for the out GEMV.
 extern "C" __global__ void norm_gate(float* o, const float* w, const float* z, int n, float eps, signed char* xq, int sig) {
