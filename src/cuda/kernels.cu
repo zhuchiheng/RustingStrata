@@ -7656,6 +7656,11 @@ __device__ void attn_prefill_llama(const float* q, const u16* kc, const u16* vc,
     }
 DEF_FA(64) DEF_FA(128) DEF_FA(256)
 
+// `STRATA_GATHER_ILP=1`: the gather's dot-product reductions are hoisted out of the fma loop (see the
+// body). Numerically identical; the point is instruction-level parallelism. Set once from the host.
+__device__ int GATHER_ILP = 0;
+extern "C" __global__ void gather_ilp_set(int v) { GATHER_ILP = v; }
+
 // ---- QSA gather prefill (head_dim 256) ----
 // grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
 // cells (qsa_select's cell-list mode: [count, cells...], count -1 = dense row 0 ..= pos), so the block's cost is flat
@@ -7701,6 +7706,38 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
             }
             for (int d = 0; d < PER; d++) kf[j][d] = hraw(kr[j], d);
         }
+        // `STRATA_GATHER_ILP=1`: compute all J*G dot products first, then reduce them, so the warp
+        // reductions do not each sit behind a fresh chain of 8 fma.
+        //
+        // The kernel is latency-bound, not bandwidth- or compute-bound: `--kv f16` reads 3.6x the bytes and
+        // removes the whole dequant, and the kernel got 1.8% faster; its fp32 arithmetic floor is 0.3 ms
+        // against 34 ms measured. What is left is the dependency chain. One dot product is 8 fma followed by
+        // five serial shuffles, so ~150 cycles of latency carry ~8 cycles of work, and four warps a scheduler
+        // cannot hide it. Hoisting the reduction makes the J*G reductions independent of each other, which is
+        // what the scheduler needs to overlap them.
+        //
+        // Numerically identical: the same 8 fma and the same five xor-shuffle steps over the same values, only
+        // issued in a different order. The guard is a byte comparison of the reply.
+        const bool ilp = GATHER_ILP;
+        if (ilp) {
+            float s[J][G];
+#pragma unroll
+            for (int j = 0; j < J; j++)
+#pragma unroll
+                for (int i = 0; i < G; i++) {
+                    float v = 0.0f;
+                    for (int d = 0; d < PER; d++) v += sq[i * hd + lane * PER + d] * kf[j][d];
+                    s[j][i] = v;
+                }
+#pragma unroll
+            for (int j = 0; j < J; j++)
+#pragma unroll
+                for (int i = 0; i < G; i++) {
+                    float v = warp_sum(s[j][i]);
+                    int t = c0 + w * J + j;
+                    if (lane == 0) ss[i * C + w * J + j] = t < n ? v * scale : -INFINITY;
+                }
+        } else {
 #pragma unroll
         for (int j = 0; j < J; j++)
 #pragma unroll
@@ -7711,6 +7748,7 @@ __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16*
                 int t = c0 + w * J + j;
                 if (lane == 0) ss[i * C + w * J + j] = t < n ? s * scale : -INFINITY;
             }
+        }
         __syncthreads();
         // Online softmax: warp w owns heads w, w + W, ...; it reads all C cells the four warps wrote.
         for (int i = w; i < G; i += W) {
