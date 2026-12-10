@@ -2038,6 +2038,32 @@ impl Backend for Gpu {
             launch!(self, "qsa_score_t", cfg((4 * self.sms as u32, 1), 256, 0), q, pool, score, step, r0 as i32, rows as i32, nbs as i32, top as i32);
         }
         if prof { self.wait()?; crate::gpu_model::pf_prof::add_score(t0.elapsed().as_secs_f64()); }
+        // `STRATA_QSA_CELLS=1`: one-shot dump of the cell lists of 16 consecutive rows, to measure how much a
+        // tile-major gather could share. `attn_prefill_gather` is 20% of a real prefill and runs 2.0x off its
+        // bandwidth floor; whether a tile's rows overlap decides if that gap is reachable at all.
+        if std::env::var_os("STRATA_QSA_CELLS").is_some() && r0 == 0 && rows >= 16 && mw == 0 {
+            static ONCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+            if !ONCE.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                let st = if mw == 0 && rows >= 16 && crate::cuda::qsa_select_hip_mode() == 1 {
+                    launch!(self, "qsa_select_g", cfg((rows as u32, 1), 512, 0), score, sel, step, r0 as i32, nbs as i32, top as i32, sst as i32);
+                } else {
+                    launch!(self, "qsa_select", cfg((rows as u32, 1), 1024, 0), score, sel, mask, step, r0 as i32, nbs as i32, top as i32, sst as i32, mw as i32, 0i32);
+                };
+                let _ = st;
+                self.wait()?;
+                let mut buf = vec![0i32; 16 * sst];
+                let b = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr().cast::<u8>(), 4 * buf.len()) };
+                self.dtoh(&Buf::new(sel, 4 * 16 * sst, ()), 0, b)?;
+                let mut line = String::new();
+                for r in 0..16 {
+                    let n = buf[r * sst].max(0) as usize;
+                    let cells: Vec<i32> = buf[r * sst + 1..r * sst + 1 + n.min(sst - 1)].to_vec();
+                    let set: std::collections::BTreeSet<i32> = cells.iter().copied().collect();
+                    line.push_str(&format!("[{n}:{}]", set.len()));
+                }
+                crate::say!("qsa_cells first 16 rows (count:unique): {line}");
+            }
+        }
         // The selection is 51% of a deep prefill chunk here, and the 1024-thread qsa_select is the fastest of the three
         // on this backend once qsa_score_t feeds it (measured 2026-12-08 at 300K: 275 ms against 633 for the 512-thread
         // g and 623 for a 256-thread row walk). `STRATA_QSA_SELECT=g` takes the g variant for an A/B.
