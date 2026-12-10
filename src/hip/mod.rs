@@ -1951,11 +1951,12 @@ impl Backend for Gpu {
         anyhow::ensure!(crate::cuda::attn_prefill_gather_fits(nh, nkv, hd),
                         "attn_prefill_gather: head_dim {hd} with {nh} heads on {nkv} KV heads unsupported (256, group 1/2/4/8/12/16)");
         // `STRATA_GATHER_ILP=1`: set the gather's ILP flag once, before the launch below reads it.
-        if crate::cuda::gather_ilp() || crate::cuda::gather_c64() {
+        {
             static SET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
             if !SET.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 launch!(self, "gather_ilp_set", cfg((1, 1), 32, 0),
                         crate::cuda::gather_ilp() as i32, crate::cuda::gather_c64() as i32);
+                launch!(self, "kv_vec4_set", cfg((1, 1), 32, 0), crate::cuda::kv_vec4() as i32);
             }
         }
         let smem = crate::cuda::attn_prefill_gather_smem(nh / nkv, hd);
