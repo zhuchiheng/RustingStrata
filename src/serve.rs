@@ -899,6 +899,10 @@ pub struct Stats {
     pub prompt_tokens: u64,
     pub cached_tokens: u64,
     pub completion_tokens: u64,
+    /// Requests whose client closed the connection before the reply finished (`serve::gone`). The engine stops
+    /// generating for them, so this is the count of work that was cut short rather than completed -- without it a
+    /// cancelled request and a slow one look the same from the outside.
+    pub cancelled: u64,
     /// The latest requests, oldest first (at most 40).
     pub recent: std::collections::VecDeque<Last>,
 }
@@ -1100,6 +1104,7 @@ impl Stats {
             s += &format!("# HELP strata_{name} {help}\n# TYPE strata_{name} {kind}\nstrata_{name} {v}\n");
         };
         m("up", "gauge", "1 when a model is loaded and not loading.", (self.model.is_some() && !self.loading) as u64);
+        m("cancelled", "counter", "Requests whose client closed the connection before the reply finished.", self.cancelled);
         m("slots", "gauge", "Requests generated at once (--parallel).", self.slots as u64);
         m("busy", "gauge", "Replies being generated.", self.busy as u64);
         m("waiting", "gauge", "Requests being read, generated or queued.", waiting as u64);
