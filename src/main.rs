@@ -6119,6 +6119,9 @@ fn handle(mut w: TcpStream, q: anyhow::Result<serve::Request>, l: Option<&mut Lo
                     // Logged with the tokens decoded so far, which a client that left may have received.
                     let gone = serve::gone(&w);
                     last.finish = if gone { "cut" } else { "error" }.into();
+                    // Counted, not just labelled: `finish: "cut"` is per request and scrolls away, while the
+                    // question "how much work do we throw away on clients that leave" needs a total.
+                    if gone { s.stats.lock().unwrap().cancelled += 1; }
                     // A request that failed before its prefill ended measured no prefill speed (t1 is still t0).
                     if !prefilled { last.prefill_ms = 0.0; }
                     if prefilled || !gone { log(&last, &experts, &drafts); }
