@@ -18,8 +18,8 @@ pub(crate) const QTYPES: [GgmlType; 30] = {
     use GgmlType::*;
     [F32, BF16, F8E4M3, Q8_0, Q2K, Q3K, Q4K, Q5K, Q6K, IQ1S, IQ1M, IQ2XXS, IQ2XS, IQ2S, IQ3XXS, IQ3S, IQ4XS, IQ4NL, Q2_0, TQ1_0, PTQ1_0, TQ2_0, TQ2T, TQK6, TQK7, Q4_1, Q5_1, Q4_0, Q5_0, NVFP4]
 };
-pub(crate) const KERNELS: [&str; 95] = [
-    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_score_w", "qsa_select", "qsa_select_g", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "norm_gate",
+pub(crate) const KERNELS: [&str; 96] = [
+    "lora_a", "lora_b", "ds_rope", "rope_freq", "rope_cs", "qsa_pool", "qsa_score", "qsa_score_t", "qsa_score_w", "qsa_select", "qsa_select_g", "rms_norm", "quant_xq", "argmax_part", "argmax_rows", "l2_norm", "rope_neox", "rms_norm_rope", "add", "swiglu", "swiglu_clamp", "situ", "situ_q", "softcap", "swiglu_q", "ssm_gates", "conv_silu", "deltanet_seq", "deltanet_chunk16", "norm_gate",
     "hc_mix_q", "hc_write_norm", "kv_store", "kv_store_turbo", "attn_merge", "ha_post", "ha_wait", "router_topk", "moe_combine", "moe_route", "conv_seq", "conv_state",
     "moe_combine_seq", "moe_prefetch", "attn_prefill_64", "attn_prefill_128", "attn_prefill_256", "attn_prefill_gather", "quant_q8", "gemm_splitk_sum", "x_to_f16",
     "hc_silu", "hc_mix", "hc_write", "ple_gate", "ple_conv", "dflash2_conv", "hadamard",
@@ -711,6 +711,17 @@ pub(crate) fn qsa_score_check_on() -> bool { *QSA_SCORE_CHECK }
 /// `STRATA_QSA_SCORE=wmma`: the QSA block score on the f16 matrix cores (`qsa_score_w`), with the pool stored as f16
 /// by `qsa_pool_w`. Off by default: it changes the score by f16 rounding, which a CPU simulation on unit-norm
 /// vectors put at 0.006% of the top-512 blocks per row (bf16 would be 0.18%). See `qsa_score_w` in kernels.cu.
+/// `STRATA_GDN_CHUNK=1`: the chunked gated-delta-rule scan (`deltanet_chunk16`) instead of the serial walk.
+///
+/// Off by default: `deltanet_seq` is the reference the chunked form is checked against (`tests/chunked_gdn.rs`), and
+/// the chunked kernel does not produce the per-token snapshots a speculative rollback needs -- the host keeps the
+/// serial path whenever `nsnap > 0`.
+pub(crate) fn gdn_chunk() -> bool {
+    static C: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_GDN_CHUNK").is_ok_and(|v| v == "1")
+    });
+    *C
+}
 pub(crate) fn qsa_score_wmma() -> bool {
     static W: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("STRATA_QSA_SCORE").is_ok_and(|v| v == "wmma")

@@ -1726,6 +1726,19 @@ impl Backend for Gpu {
                 dk: usize, dv: usize, scale: f32, t: usize, ych: usize, snap: u64, nsnap: usize) -> anyhow::Result<()> {
         let rows = 512 / dk.max(1);
         anyhow::ensure!(matches!(dk, 32 | 64 | 128 | 256) && dv % rows == 0, "deltanet: head dims {dk}/{dv} unsupported");
+        // `STRATA_GDN_CHUNK=1` and no snapshots asked for: the chunked form. It needs dk x 8*rows floats of state in
+        // shared memory plus the chunk's K/Q/V, so the shape gate is explicit rather than assumed.
+        let chunked = crate::cuda::gdn_chunk() && snap == 0 && nsnap == 0;
+        if chunked {
+            let smem = (dk * 8 * rows + 16 * dk * 2 + 16 * rows * 2 + 16 * 16 * 2 + 16 * 2) * 4;
+            if smem > self.max_smem {
+                bail!("deltanet chunked: {smem} B of shared memory, {} allowed", self.max_smem);
+            }
+            launch!(self, "deltanet_chunk16", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, smem as u32),
+                    y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32,
+                    snap, nsnap as i32, dt_bias, a, 0u64);
+            return Ok(());
+        }
         launch!(self, "deltanet_seq", cfg((nv as u32, dv.div_ceil(8 * rows) as u32), 256, 0),
                 y, s, beta, g, o, nk as i32, nv as i32, interleave as i32, dk as i32, dv as i32, scale, t as i32, ych as i32,
                 snap, nsnap as i32, dt_bias, a, 0u64);
