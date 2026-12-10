@@ -7659,7 +7659,8 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // `STRATA_GATHER_ILP=1`: the gather's dot-product reductions are hoisted out of the fma loop (see the
 // body). Numerically identical; the point is instruction-level parallelism. Set once from the host.
 __device__ int GATHER_ILP = 0;
-extern "C" __global__ void gather_ilp_set(int v) { GATHER_ILP = v; }
+__device__ int GATHER_C64 = 0;
+extern "C" __global__ void gather_ilp_set(int ilp, int c64) { GATHER_ILP = ilp; GATHER_C64 = c64; }
 
 // ---- QSA gather prefill (head_dim 256) ----
 // grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
@@ -7669,11 +7670,14 @@ extern "C" __global__ void gather_ilp_set(int v) { GATHER_ILP = v; }
 // geometry: each block is one KV head, all G = nh / nkv query heads of it. hd = 256 (PER = 8: 32 lanes x 8 dims).
 // K/V are dequantized by ldkv exactly as attn_decode_t does (q8 or f16; the rotated turbo layouts would need Q and
 // the output rotated, and the HIP backend does not offer them).
-template <int G>
+template <int G, int GATHER_C>
 __device__ __forceinline__ void attn_prefill_gather_t(const float* q, const u16* kc, const u16* vc, const float* qg,
                                                       float* out, const int* step, int nh, int nkv, float scale,
                                                       const int* sel, int sst) {
-    constexpr int hd = 256, PER = 8, C = 32, W = 4, J = C / W;  // cells per chunk, per warp
+    // `GATHER_C` cells a chunk. 32 is the original; 64 halves the barrier count (three per chunk) at 1 KB more
+    // shared memory, which still leaves four blocks a CU. Nothing else changes: the same fma, the same
+    // reductions, the same order of operations within a cell.
+    constexpr int hd = 256, PER = 8, C = GATHER_C, W = 4, J = C / W;  // cells per chunk, per warp
     extern __shared__ float ga_sm[];
     float* sq = ga_sm;                  // G * hd query values
     float* sacc = sq + G * hd;          // W * hd block partials of the epilogue
@@ -7798,12 +7802,18 @@ extern "C" __global__ void __launch_bounds__(128) attn_prefill_gather(const floa
                                                                      const float* qg, float* out, const int* step, int T,
                                                                      int nh, int nkv, float scale, const int* sel, int sst) {
     switch (nh / nkv) {
-        case 1: attn_prefill_gather_t<1>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 2: attn_prefill_gather_t<2>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 4: attn_prefill_gather_t<4>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 8: attn_prefill_gather_t<8>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 12: attn_prefill_gather_t<12>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
-        case 16: attn_prefill_gather_t<16>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 1: if (GATHER_C64) attn_prefill_gather_t<1, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<1, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 2: if (GATHER_C64) attn_prefill_gather_t<2, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<2, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 4: if (GATHER_C64) attn_prefill_gather_t<4, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<4, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 8: if (GATHER_C64) attn_prefill_gather_t<8, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<8, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 12: if (GATHER_C64) attn_prefill_gather_t<12, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<12, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
+        case 16: if (GATHER_C64) attn_prefill_gather_t<16, 64>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst);
+                 else attn_prefill_gather_t<16, 32>(q, kc, vc, qg, out, step, nh, nkv, scale, sel, sst); break;
         default: __trap();
     }
 }

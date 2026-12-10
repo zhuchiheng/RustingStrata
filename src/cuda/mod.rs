@@ -442,7 +442,9 @@ pub(crate) fn attn_prefill_gather_reads_kv(k_mode: u32, v_mode: u32) -> bool { k
 /// chunk's `G * C` scores (overwritten by their weights), and the `G` rescale / max / sum words. The single place that knows the layout;
 /// the kernel's `ga_sm` carves the same buffer in the same order.
 pub(crate) fn attn_prefill_gather_smem(g: usize, hd: usize) -> usize {
-    const C: usize = 32;
+    // Must match `GATHER_C` in the kernel's dispatch: 64 under `STRATA_GATHER_C64`, else 32.
+    let c = if gather_c64() { 64 } else { 32 };
+    let C: usize = c;
     (g * hd + 4 * hd + g * C + 3 * g) * 4
 }
 
@@ -722,6 +724,15 @@ pub(crate) fn qsa_score_check_on() -> bool { *QSA_SCORE_CHECK }
 /// faster; its fp32 arithmetic floor is 0.3 ms against 34 ms measured. What is left is the dependency chain -- 8 fma
 /// behind five serial shuffles, which four warps a scheduler cannot hide. Hoisting the reduction makes the J*G
 /// reductions independent of each other. Numerically identical, so the guard is a byte comparison of the reply.
+/// `STRATA_GATHER_C64=1`: the gather walks 64 cells a chunk instead of 32, which halves its barrier count (three
+/// `__syncthreads()` per chunk) for 1 KB more shared memory -- still four blocks a CU. Nothing else changes.
+pub(crate) fn gather_c64() -> bool {
+    static C: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+        std::env::var("STRATA_GATHER_C64").is_ok_and(|v| v == "1")
+    });
+    *C
+}
+
 pub(crate) fn gather_ilp() -> bool {
     static I: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
         std::env::var("STRATA_GATHER_ILP").is_ok_and(|v| v == "1")
