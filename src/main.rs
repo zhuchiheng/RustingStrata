@@ -6565,6 +6565,62 @@ mod flag_tests {
         assert!(super::backed_best(&result(&base)).is_none());
     }
 
+    /// A snapshot of what `resolve_flags` does over the whole input space, so a change to the reroute rules is a
+    /// visible diff rather than a silent behaviour change.
+    ///
+    /// This is the part of #66 that applies here: the engine has no argv layer to freeze (clap builds the flags
+    /// directly), but it does have one pure function that decides "what you asked for" -> "what runs", and until now
+    /// that function was only checked point by point. The table below covers every branch of it: gpu on and off,
+    /// parallel 0/1/2/4/255/256, mtp 0/1/3, and a model with and without an MTP head.
+    ///
+    /// The expectation is written out in full on purpose. If a future change makes `--mtp 3` on a headless model
+    /// draft anyway, or makes `--parallel 2` keep MTP, this test fails and the diff says exactly what moved.
+    #[test]
+    fn resolve_flags_snapshot() {
+        // (gpu, parallel, mtp, n_nextn) -> (notes, slots, drafts)
+        let cases: &[((bool, usize, usize, usize), (&[&str], usize, usize))] = &[
+            // The plain cases: nothing set, nothing said.
+            ((true, 0, 0, 0), (&[], 1, 0)),
+            ((true, 1, 0, 0), (&[], 1, 0)),
+            ((true, 1, 0, 1), (&[], 1, 0)),
+            // Drafts on a model that has a head: kept, at the depth asked for.
+            ((true, 1, 1, 1), (&[], 1, 1)),
+            ((true, 1, 3, 1), (&[], 1, 3)),
+            ((true, 1, 3, 2), (&[], 1, 3)),
+            // Drafts on a model without a head: off, and said so.
+            ((true, 1, 3, 0), (&["--mtp 3: this model has no MTP head: decoding without drafts"], 1, 0)),
+            // Slots and drafts together: slots win, drafts off, one message naming both.
+            ((true, 2, 1, 1), (&["--parallel 2 and --mtp 1: not supported together, decoding without MTP drafts"], 2, 0)),
+            ((true, 4, 1, 1), (&["--parallel 4 and --mtp 1: not supported together, decoding without MTP drafts"], 4, 0)),
+            // Slots without drafts is fine.
+            ((true, 4, 0, 1), (&[], 4, 0)),
+            ((true, 255, 0, 0), (&[], 255, 0)),
+            // No GPU: slots and drafts both need it, and both say so.
+            ((false, 0, 0, 0), (&[], 1, 0)),
+            ((false, 1, 0, 0), (&[], 1, 0)),
+            ((false, 2, 0, 0), (&["--parallel 2: requires --gpu (the CPU answers one request at a time)"], 2, 0)),
+            ((false, 1, 1, 1), (&["--mtp 1: requires --gpu: decoding without drafts"], 1, 0)),
+            ((false, 2, 1, 1),
+             (&["--parallel 2: requires --gpu (the CPU answers one request at a time)",
+                "--mtp 1: requires --gpu: decoding without drafts"], 2, 0)),
+        ];
+        for &((gpu, par, mtp, nn), (want_notes, want_slots, want_drafts)) in cases {
+            let (notes, slots, drafts) = resolve_flags(gpu, par, mtp, nn)
+                .unwrap_or_else(|e| panic!("resolve_flags({gpu}, {par}, {mtp}, {nn}) failed: {e:#}"));
+            let got: Vec<&str> = notes.iter().map(String::as_str).collect();
+            assert_eq!(
+                (got.as_slice(), slots, drafts),
+                (want_notes, want_slots, want_drafts),
+                "resolve_flags(gpu={gpu}, parallel={par}, mtp={mtp}, n_nextn={nn})"
+            );
+        }
+        // Out of range is an error, not a clamp: a silent clamp would run with a slot count nobody asked for.
+        for bad in [256usize, 1000] {
+            let e = resolve_flags(true, bad, 0, 0).unwrap_err().to_string();
+            assert!(e.contains("--parallel") && e.contains("1 to 255"), "--parallel {bad}: {e}");
+        }
+    }
+
     #[test]
     fn parallel_mtp_are_explained() {
         // `--parallel` with MTP: MTP off, one message naming both flags.
