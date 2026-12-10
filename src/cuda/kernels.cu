@@ -5196,10 +5196,25 @@ template <int M, int PER, int BITS = TQ_KBITS> __device__ __forceinline__ void l
         int w = off % hd;
         const unsigned char* r = (const unsigned char*)c + off / hd * (hd / 2 + hd / 16);
         float d = h2f(*(const u16*)(r + hd / 2 + 2 * (w / 32)));
-        for (int i = 0; i < PER / 2; i++) {
-            unsigned b = r[w / 2 + i];
-            int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
-            o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+        // PER/2 bytes, four nibbles a word. `STRATA_KV_VEC4=1` reads them as one 32-bit load and unpacks,
+        // instead of PER/2 separate byte loads that all land in the same 32-byte sector.
+        //
+        // The alignment holds by construction: w = off % hd and off = cell * nkv * hd + lane * PER, so
+        // w = lane * PER = lane * 8 and w / 2 = lane * 4.
+        const bool vec4 = KV_VEC4 && PER == 8 && (w & 7) == 0;
+        if (vec4) {
+            unsigned b = *(const unsigned*)(r + w / 2);
+#pragma unroll
+            for (int i = 0; i < PER / 2; i++) {
+                int q0 = (int)((b >> (8 * i)) & 15u) - 8, q1 = (int)((b >> (8 * i + 4)) & 15u) - 8;
+                o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+            }
+        } else {
+            for (int i = 0; i < PER / 2; i++) {
+                unsigned b = r[w / 2 + i];
+                int q0 = (int)(b & 15u) - 8, q1 = (int)(b >> 4) - 8;
+                o[i] = (unsigned)f2h((float)q0 * d) | ((unsigned)f2h((float)q1 * d) << 16);
+            }
         }
     } else if constexpr (M == 1) {
         int w = off % hd;
@@ -7659,8 +7674,10 @@ DEF_FA(64) DEF_FA(128) DEF_FA(256)
 // `STRATA_GATHER_ILP=1`: the gather's dot-product reductions are hoisted out of the fma loop (see the
 // body). Numerically identical; the point is instruction-level parallelism. Set once from the host.
 __device__ int GATHER_ILP = 0;
+__device__ int KV_VEC4 = 0;
 __device__ int GATHER_C64 = 0;
 extern "C" __global__ void gather_ilp_set(int ilp, int c64) { GATHER_ILP = ilp; GATHER_C64 = c64; }
+extern "C" __global__ void kv_vec4_set(int v) { KV_VEC4 = v; }
 
 // ---- QSA gather prefill (head_dim 256) ----
 // grid = (T, nkv), block = 128 (4 warps): token qi = blockIdx.x (position step[0] + qi) attends only its `sel` row of
